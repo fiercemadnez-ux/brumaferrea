@@ -2494,7 +2494,10 @@ func _add_collision(node: Node) -> void:
 			if not has_collision_terrain:
 				_ensure_stream_collision(mi)
 			continue
-		if lower.contains("building"):
+		if lower.contains("building") or lower.contains("_walls_"):
+			# Muralha é arquitetura da cidade, não detalhe: com o limite de
+			# detalhe (135 m) e fade por dithering ela sumia conforme o
+			# ângulo/distância da câmera.
 			mi.visibility_range_end = BUILDING_RENDER_DISTANCE
 			mi.visibility_range_end_margin = 22.0
 		elif lower.contains("landmark") or lower.contains("poi"):
@@ -2505,9 +2508,10 @@ func _add_collision(node: Node) -> void:
 			mi.visibility_range_end_margin = 16.0
 		# Fade por dithering evita que detalhes simplesmente apareçam/desapareçam.
 		mi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
-		if lower.contains("building"):
-			# As superfícies de parede dos prédios devem continuar visíveis quando
-			# a câmera olha de lado; o limite de distância continua ativo.
+		if lower.contains("building") or lower.contains("_walls_"):
+			# As superfícies de parede dos prédios e das muralhas devem
+			# continuar visíveis quando a câmera olha de lado; o limite de
+			# distância continua ativo.
 			_stabilize_city_building_rendering(mi)
 		# Árvores e grandes meshes de ambiente são combinados num único objeto;
 		# aplicar distância por origem esconderia a floresta inteira de uma vez.

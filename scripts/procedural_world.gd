@@ -854,11 +854,25 @@ func _rock_mesh() -> ArrayMesh:
 	return mesh
 
 
+func _bush_mesh() -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	_cone(st, Vector3(0, 0.1, 0), 1.05, 1.25, Color(0.18, 0.38, 0.19), 7)
+	_cone(st, Vector3(0.55, 0.05, 0.3), 0.7, 0.9, Color(0.22, 0.44, 0.21), 6)
+	st.generate_normals()
+	var mesh := st.commit()
+	mesh.surface_set_material(0, _mat_vertex)
+	return mesh
+
+
 func _scatter_vegetation() -> void:
 	var tree_transforms: Array[Transform3D] = []
+	var bush_transforms: Array[Transform3D] = []
 	var rock_transforms: Array[Transform3D] = []
-	for _try in 26000:
-		if tree_transforms.size() >= 3200 and rock_transforms.size() >= 700:
+	# Floresta densa: umidade alta fecha a mata (probabilidade ao quadrado
+	# concentra), cada árvore aceita pode ganhar satélites e arbustos ao redor.
+	for _try in 90000:
+		if tree_transforms.size() >= 9500 and rock_transforms.size() >= 900:
 			break
 		var p := Vector2(_rng.randf_range(-1720.0, 1720.0), _rng.randf_range(-1720.0, 1720.0))
 		var h := height_at(p.x, p.y)
@@ -873,15 +887,36 @@ func _scatter_vegetation() -> void:
 			continue
 		var moisture := _noise_moisture.get_noise_2d(p.x, p.y) * 0.5 + 0.5
 		var slope := _slope_at(p.x, p.y)
-		if slope < 0.5 and _rng.randf() < moisture * 0.85 and tree_transforms.size() < 3200:
+		if slope < 0.5 and _rng.randf() < moisture * moisture * 1.15 and tree_transforms.size() < 9500:
 			var scale := _rng.randf_range(0.8, 1.7)
 			var basis := Basis(Vector3.UP, _rng.randf() * TAU).scaled(Vector3.ONE * scale)
 			tree_transforms.append(Transform3D(basis, Vector3(p.x, h - 0.15, p.y)))
-		elif rock_transforms.size() < 700 and _rng.randf() < 0.10:
+			# Satélites: família de árvores fecha os vãos da mata.
+			if moisture > 0.55 and _rng.randf() < 0.6:
+				for _sat in _rng.randi_range(1, 2):
+					if tree_transforms.size() >= 9500:
+						break
+					var sp := p + Vector2(_rng.randf_range(-6.5, 6.5), _rng.randf_range(-6.5, 6.5))
+					var sh := height_at(sp.x, sp.y)
+					if sh < 1.6 or sh > 62.0:
+						continue
+					var ss := _rng.randf_range(0.55, 1.25)
+					var sb := Basis(Vector3.UP, _rng.randf() * TAU).scaled(Vector3.ONE * ss)
+					tree_transforms.append(Transform3D(sb, Vector3(sp.x, sh - 0.15, sp.y)))
+			# Sub-bosque.
+			if _rng.randf() < 0.5 and bush_transforms.size() < 5200:
+				var bp := p + Vector2(_rng.randf_range(-3.6, 3.6), _rng.randf_range(-3.6, 3.6))
+				var bh := height_at(bp.x, bp.y)
+				if bh >= 1.6:
+					var bs := _rng.randf_range(0.7, 1.6)
+					var bb := Basis(Vector3.UP, _rng.randf() * TAU).scaled(Vector3.ONE * bs)
+					bush_transforms.append(Transform3D(bb, Vector3(bp.x, bh - 0.1, bp.y)))
+		elif rock_transforms.size() < 900 and _rng.randf() < 0.10:
 			var scale := _rng.randf_range(0.7, 2.6)
 			var basis := Basis(Vector3.UP, _rng.randf() * TAU).scaled(Vector3(scale, scale * _rng.randf_range(0.6, 1.1), scale))
 			rock_transforms.append(Transform3D(basis, Vector3(p.x, h - 0.25, p.y)))
 	_add_multimesh("OW_Trees", _tree_mesh(), tree_transforms)
+	_add_multimesh("OW_Bushes", _bush_mesh(), bush_transforms)
 	_add_multimesh("OW_Rocks", _rock_mesh(), rock_transforms)
 
 

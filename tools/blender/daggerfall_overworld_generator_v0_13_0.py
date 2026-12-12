@@ -1,4 +1,4 @@
-# Daggerfall Overworld Generator — v0.13.0
+# Daggerfall Overworld Generator — v0.13.1
 # Novidades em relação à v0.12.0 (pacote de desempenho/visual):
 #   * Atlas único das construções: 2 primitivas por casa (atlas + lanterna).
 #   * Janelas e lanternas como planos, não caixas completas.
@@ -7,10 +7,13 @@
 #   * Exportação: JPEG, sem vertex colors, sem -colonly (opcional), com
 #     validação do GLB gerado (tamanho, primitivas, metadados).
 #   * Limpeza de imagens/materiais órfãos de gerações anteriores.
+# v0.13.1: florestas densas de verdade (amostragem fina + agrupamento +
+#   sub-bosque: arbustos, mudas, pedras e troncos caídos) e muralha com
+#   origem no centro da cidade, mais grossa e com ameias.
 bl_info = {
     "name": "Procedural RPG Overworld Generator",
     "author": "Ravenhold / Custom",
-    "version": (0, 13, 0),
+    "version": (0, 13, 1),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > Overworld",
     "description": "Gera um overworld contínuo de RPG com relevo, biomas, rios, estradas, assentamentos e POIs (Daggerfall Overworld Generator v0.13.0)",
@@ -37,7 +40,7 @@ from mathutils import Vector, noise
 ROOT_COLLECTION = "Overworld_Generated"
 SEA_FLOOR_DEPTH = 32.0
 GENERATOR_NAME = "Procedural RPG Overworld Generator"
-GENERATOR_VERSION = "0.13.0"
+GENERATOR_VERSION = "0.13.1"
 METADATA_SCHEMA_VERSION = 4
 ROAD_MASK_ATTR = "OW_RoadMask"
 ROAD_COLOR = (0.30, 0.23, 0.15, 1)
@@ -310,7 +313,7 @@ def _set_emissive(mat, color, strength):
 ROCK_SURFACE = (0.36, 0.34, 0.31)
 SNOW_SURFACE = (0.90, 0.92, 0.94)
 DRY_GRASS = (0.42, 0.38, 0.19)
-CANOPY_MATERIALS = ["OW_Leaves_A", "OW_Leaves_B", "OW_Leaves_C", "OW_Pine", "OW_SnowCap"]
+CANOPY_MATERIALS = ["OW_Leaves_A", "OW_Leaves_B", "OW_Leaves_C", "OW_Pine", "OW_SnowCap", "OW_Stone"]
 LEAF_TINTS = {
     "OW_Leaves_A": (0.86, 1.0, 0.80),
     "OW_Leaves_B": (1.0, 0.90, 0.60),
@@ -721,13 +724,13 @@ def _add_cone(bld, cx, cy, z0, r0, r1, height, sides, mat, rng, jitter=0.08):
             bld.face((base[k], base[k + 1], apex), mat)
 
 
-def _add_trunk(bld, x, y, z0, height, radius, rng, sides=6):
+def _add_trunk(bld, x, y, z0, height, radius, rng, sides=5):
     """Tapered trunk with root flare and a slight lean; bark UVs wrap around the circumference."""
     lean = rng.uniform(0.0, math.tau)
     amount = rng.uniform(0.0, 0.12) * height
     lx, ly = math.cos(lean) * amount, math.sin(lean) * amount
     rings = []
-    for f, rf in ((0.0, 1.35), (0.45, 0.9), (1.0, 0.58)):
+    for f, rf in ((0.0, 1.35), (1.0, 0.58)):
         zz = z0 + height * f
         ox, oy = lx * f * f, ly * f * f
         ring = []
@@ -747,12 +750,12 @@ def _add_trunk(bld, x, y, z0, height, radius, rng, sides=6):
 
 
 def _add_pine(bld, x, y, z0, tree_h, crown_r, rng, snowy):
-    tiers = 4
+    tiers = 3
     for t in range(tiers):
         base_z = z0 + tree_h * (0.18 + 0.14 * t)
         tier_h = tree_h * (0.44 - 0.06 * t)
         radius = crown_r * (1.0 - 0.16 * t) * rng.uniform(0.9, 1.1)
-        _add_cone(bld, x, y, base_z, radius, 0.0, tier_h, 7, 3, rng, jitter=0.14)
+        _add_cone(bld, x, y, base_z, radius, 0.0, tier_h, 6, 3, rng, jitter=0.14)
         if snowy:
             f = 0.5
             _add_cone(bld, x, y, base_z + tier_h * f, radius * (1.0 - f) * 1.04, 0.0,
@@ -760,17 +763,18 @@ def _add_pine(bld, x, y, z0, tree_h, crown_r, rng, snowy):
 
 
 def _add_broadleaf(bld, x, y, z_crown, tree_h, crown_r, rng, snowy):
-    for k in range(rng.randint(3, 5)):
+    # v0.13.1: floresta densa pede árvore barata — 3 bolhas nível 0 maiores
+    # leem como copa cheia de longe e custam 1/4 dos triângulos do nível 1.
+    for k in range(3):
         ang = rng.uniform(0.0, math.tau)
         dist = crown_r * rng.uniform(0.0, 0.5)
         cx = x + math.cos(ang) * dist
         cy = y + math.sin(ang) * dist
         cz = z_crown + rng.uniform(-0.08, 0.16) * tree_h
-        rx = crown_r * rng.uniform(0.6, 0.85)
+        rx = crown_r * rng.uniform(0.72, 0.98)
         rz = rx * rng.uniform(0.7, 0.9)
-        # v0.13: nível 1 para todas as copas (o nível 2 quadruplicava os
-        # triângulos da copa principal sem ganho visível à distância de jogo).
-        _add_blob(bld, cx, cy, cz, rx, rx, rz, rng.randrange(3), rng, level=1)
+        _add_blob(bld, cx, cy, cz, rx, rx, rz, rng.randrange(3), rng,
+                  lumpy=0.22, level=0)
         if snowy:
             _add_blob(bld, cx, cy, cz + rz * 0.55, rx * 0.7, rx * 0.7, rz * 0.4, 4, rng, lumpy=0.08)
 
@@ -2953,13 +2957,53 @@ def create_witch_hut(collection, x, y, z, rng):
     return obj
 
 
+def _add_bush(bld, x, y, z, rng, snowy):
+    """Arbusto baixo do sub-bosque: 1-2 bolhas nível 0, sem tronco."""
+    for _ in range(rng.randint(1, 2)):
+        r = rng.uniform(0.55, 1.15)
+        _add_blob(bld, x + rng.uniform(-0.5, 0.5), y + rng.uniform(-0.5, 0.5),
+                  z + r * 0.55, r, r, r * 0.72, rng.randrange(3), rng,
+                  lumpy=0.24, level=0)
+    if snowy:
+        _add_blob(bld, x, y, z + 0.85, 0.55, 0.55, 0.25, 4, rng, lumpy=0.1, level=0)
+
+
+def _add_rock(bld, x, y, z, rng):
+    """Pedra aflorando: bolha achatada e irregular no material de pedra (índice 5)."""
+    r = rng.uniform(0.5, 1.5)
+    _add_blob(bld, x, y, z + r * 0.28, r, r * rng.uniform(0.7, 1.0), r * 0.55,
+              5, rng, lumpy=0.32, level=0)
+
+
+def _add_fallen_log(bld, x, y, z, rng):
+    """Tronco caído no chão da floresta (cilindro horizontal de 6 lados)."""
+    ang = rng.uniform(0.0, math.tau)
+    length = rng.uniform(2.6, 4.6)
+    radius = rng.uniform(0.16, 0.26)
+    dx, dy = math.cos(ang), math.sin(ang)
+    px, py = -dy, dx
+    rings = []
+    for t in (-0.5, 0.5):
+        cx, cy = x + dx * length * t, y + dy * length * t
+        ring = []
+        for k in range(7):
+            a = math.tau * k / 6
+            ox = px * math.cos(a) * radius
+            oy = py * math.cos(a) * radius
+            oz = z + radius + math.sin(a) * radius
+            ring.append(bld.vert((cx + ox, cy + oy, oz), (k / 6, t * length * 0.4)))
+        rings.append(ring)
+    for k in range(6):
+        bld.face((rings[0][k], rings[0][k + 1], rings[1][k + 1], rings[1][k]), 0)
+
+
 def create_vegetation(collection, heights, biomes, slopes, settings, half, spacing, rng,
                       river_dist=None, road_hash=None, settlements=None, climate=None, caves=None,
                       clear_center=None):
     density = settings.vegetation_density
     if density <= 0:
         return 0
-    # v0.13: vegetação em chunks espaciais (grade 4x4) para o Godot conseguir
+    # Vegetação em chunks espaciais (grade 4x4) para o Godot conseguir
     # descartar por frustum o que está fora da câmera, em vez de um nó único
     # com a floresta inteira.
     chunk_size = max(256.0, float(settings.world_size) / 4.0)
@@ -2975,11 +3019,99 @@ def create_vegetation(collection, heights, biomes, slopes, settings, half, spaci
     river_clear = settings.river_width * 1.0 + 3.0 if settings.generate_rivers else -1.0
     road_clear = settings.road_width * 0.5 + 4.0
     made = 0
-    sample_step = 2 if n >= 129 else 1
-    for i in range(2, n - 2, sample_step):
-        x0 = -half + i * spacing
-        for j in range(2, n - 2, sample_step):
+    details = 0
+
+    def blocked(x, y, i, j):
+        if river_dist is not None and river_dist[i][j] < river_clear:
+            return True
+        if road_hash is not None and road_hash.near(x, y, road_clear):
+            return True
+        if clear_center is not None and math.hypot(x - clear_center[0], y - clear_center[1]) < clear_center[2]:
+            return True
+        if settlements and any(math.hypot(x - s[2], y - s[3]) <
+                               s[7].get("layout", {}).get("radius", 0) + 6 for s in settlements):
+            return True
+        if caves and any(_cave_open_at(cv, x, y) for cv in caves):
+            return True
+        return False
+
+    def plant(x, y, i, j, temp, snowiness, scale_mul=1.0):
+        """Uma árvore + chance de sub-bosque ao redor (arbusto, muda, pedra, tronco)."""
+        nonlocal made, details
+        z = sample_terrain(heights, x, y, half, spacing) - 0.25
+        scale = rng.uniform(0.72, 1.25) * scale_mul
+        tree_h = rng.uniform(6.0, 10.5) * scale
+        crown_r = rng.uniform(2.6, 4.3) * scale
+        pine_chance = clamp((0.42 - temp) / 0.22, 0.0, 1.0) * 0.8
+        if slopes[i][j] > 0.3:
+            pine_chance += 0.15
+        snowy = snowiness > 0.45
+        chunk = builders_for(x, y)
+        trunks, canopy = chunk[0], chunk[1]
+        if rng.random() < min(0.95, pine_chance):
+            _add_trunk(trunks, x, y, z, tree_h * 0.7, 0.16 * scale, rng)
+            _add_pine(canopy, x, y, z, tree_h, crown_r, rng, snowy)
+        else:
+            _add_trunk(trunks, x, y, z, tree_h * 0.55, 0.22 * scale, rng)
+            _add_broadleaf(canopy, x, y, z + tree_h * 0.66, tree_h, crown_r, rng, snowy)
+        chunk[2] += 1
+        made += 1
+        # Sub-bosque: é o detalhe que faz a floresta parecer floresta de perto.
+        roll = rng.random()
+        if roll < 0.42:
+            bx, by = x + rng.uniform(-3.4, 3.4), y + rng.uniform(-3.4, 3.4)
+            bz = sample_terrain(heights, bx, by, half, spacing) - 0.15
+            _add_bush(canopy, bx, by, bz, rng, snowy)
+            details += 1
+        elif roll < 0.56:
+            sx, sy = x + rng.uniform(-4.2, 4.2), y + rng.uniform(-4.2, 4.2)
+            sz = sample_terrain(heights, sx, sy, half, spacing) - 0.2
+            sapling_h = rng.uniform(1.6, 3.0)
+            _add_trunk(trunks, sx, sy, sz, sapling_h * 0.6, 0.07, rng)
+            if rng.random() < 0.5:
+                _add_pine(canopy, sx, sy, sz, sapling_h, rng.uniform(0.7, 1.1), rng, snowy)
+            else:
+                _add_blob(canopy, sx, sy, sz + sapling_h * 0.85, 0.85, 0.85, 0.7,
+                          rng.randrange(3), rng, lumpy=0.22, level=0)
+            details += 1
+        elif roll < 0.64:
+            rx, ry = x + rng.uniform(-3.6, 3.6), y + rng.uniform(-3.6, 3.6)
+            rz = sample_terrain(heights, rx, ry, half, spacing) - 0.2
+            _add_rock(canopy, rx, ry, rz, rng)
+            details += 1
+        elif roll < 0.70:
+            lx, ly = x + rng.uniform(-3.2, 3.2), y + rng.uniform(-3.2, 3.2)
+            lz = sample_terrain(heights, lx, ly, half, spacing) - 0.1
+            _add_fallen_log(trunks, lx, ly, lz, rng)
+            details += 1
+
+    # v0.13.1: amostragem fina em coordenadas do mundo. Antes os candidatos
+    # saíam da grade do terreno a cada 2 vértices (~43 m num mundo de 4096),
+    # o que dava ~330 árvores no mapa inteiro — árvores dispersas, não floresta.
+    # Agora o passo é ~8 m e o núcleo da mata fecha de verdade, com clareiras
+    # onde o campo de floresta cai.
+    step = clamp(spacing * 0.38, 6.0, 9.0)
+    count = int((half * 2.0) / step)
+    # O campo de floresta varia devagar (escala ~300 m): cache em grade grossa
+    # evita recalcular o fractal para cada candidato da grade fina.
+    patch_cache = {}
+
+    def patch_at(ci, cj, x, y):
+        key = (ci // 4, cj // 4)
+        value = patch_cache.get(key)
+        if value is None:
+            value = forest_field(x, y, settings)
+            patch_cache[key] = value
+        return value
+    for ci in range(count):
+        x0 = -half + (ci + 0.5) * step
+        i = clamp(int((x0 + half) / spacing), 0, n - 1)
+        for cj in range(count):
+            y0 = -half + (cj + 0.5) * step
+            j = clamp(int((y0 + half) / spacing), 0, n - 1)
             biome = biomes[i][j]
+            if biome not in ("ForestFloor", "Grassland", "Marsh"):
+                continue
             h = heights[i][j]
             if h <= settings.sea_level + 5.0 or slopes[i][j] > 0.56:
                 continue
@@ -2987,52 +3119,41 @@ def create_vegetation(collection, heights, biomes, slopes, settings, half, spaci
             temp = climate["temp"][i][j] if climate else 0.5
             snowiness = climate["snow"][i][j] if climate else 0.0
             if biome == "ForestFloor":
-                # Forest patches: dense cores, open clearings and ragged edges instead of an even scatter.
-                patch = forest_field(-half + i * spacing, -half + j * spacing, settings)
-                probability = 0.8 * density * (0.04 + 0.96 * patch) * clamp(0.6 + tone * 0.9, 0.15, 1.1)
+                patch = patch_at(ci, cj, x0, y0)
+                # Núcleo denso (patch alto) fecha a copa; borda vira clareira.
+                probability = density * (0.02 + 0.60 * patch ** 1.5) * clamp(0.65 + tone * 0.8, 0.2, 1.1)
             elif biome == "Grassland":
-                patch = forest_field(-half + i * spacing, -half + j * spacing, settings)
-                probability = 0.035 * density * (0.25 + 0.75 * patch)
-            elif biome == "Marsh":
-                probability = 0.025 * density
-            else:
-                continue
+                patch = patch_at(ci, cj, x0, y0)
+                probability = density * 0.03 * (0.15 + 0.85 * patch * patch)
+            else:  # Marsh
+                patch = 0.0
+                probability = density * 0.03
             if rng.random() > probability:
                 continue
-            x = x0 + rng.uniform(-spacing * 0.38, spacing * 0.38)
-            y = -half + j * spacing + rng.uniform(-spacing * 0.38, spacing * 0.38)
-            if river_dist is not None and river_dist[i][j] < river_clear:
+            x = x0 + rng.uniform(-step * 0.42, step * 0.42)
+            y = y0 + rng.uniform(-step * 0.42, step * 0.42)
+            if blocked(x, y, i, j):
                 continue
-            if road_hash is not None and road_hash.near(x, y, road_clear):
+            # Jitter pode empurrar a árvore para a água: confere o chão real.
+            if sample_terrain(heights, x, y, half, spacing) <= settings.sea_level + 2.5:
                 continue
-            if clear_center is not None and math.hypot(x - clear_center[0], y - clear_center[1]) < clear_center[2]:
-                continue
-            if settlements and any(math.hypot(x - s[2], y - s[3]) <
-                                   s[7].get("layout", {}).get("radius", 0) + 6 for s in settlements):
-                continue
-            if caves and any(_cave_open_at(cv, x, y) for cv in caves):
-                continue
-            z = sample_terrain(heights, x, y, half, spacing) - 0.25
-            scale = rng.uniform(0.72, 1.25)
-            tree_h = rng.uniform(6.0, 10.5) * scale
-            crown_r = rng.uniform(2.0, 3.4) * scale
-            # Cold and rocky ground favours pines; warm lowlands favour broadleaf trees.
-            pine_chance = clamp((0.42 - temp) / 0.22, 0.0, 1.0) * 0.8
-            if slopes[i][j] > 0.3:
-                pine_chance += 0.15
-            snowy = snowiness > 0.45
-            chunk = builders_for(x, y)
-            trunks, canopy = chunk[0], chunk[1]
-            if rng.random() < min(0.95, pine_chance):
-                _add_trunk(trunks, x, y, z, tree_h * 0.7, 0.16 * scale, rng)
-                _add_pine(canopy, x, y, z, tree_h, crown_r, rng, snowy)
-            else:
-                _add_trunk(trunks, x, y, z, tree_h * 0.55, 0.22 * scale, rng)
-                _add_broadleaf(canopy, x, y, z + tree_h * 0.66, tree_h, crown_r, rng, snowy)
-            chunk[2] += 1
-            made += 1
+            plant(x, y, i, j, temp, snowiness)
+            # Agrupamento: no núcleo da mata, árvores nascem em família —
+            # 1-2 satélites perto da mãe fecham os vãos entre copas.
+            if biome == "ForestFloor" and patch > 0.55 and rng.random() < 0.45 * density:
+                for _ in range(rng.randint(1, 2)):
+                    ang = rng.uniform(0.0, math.tau)
+                    dist = rng.uniform(3.6, 6.8)
+                    sx, sy = x + math.cos(ang) * dist, y + math.sin(ang) * dist
+                    si = clamp(int((sx + half) / spacing), 0, n - 1)
+                    sj = clamp(int((sy + half) / spacing), 0, n - 1)
+                    if heights[si][sj] <= settings.sea_level + 5.0 or blocked(sx, sy, si, sj):
+                        continue
+                    if sample_terrain(heights, sx, sy, half, spacing) <= settings.sea_level + 2.5:
+                        continue
+                    plant(sx, sy, si, sj, temp, snowiness, scale_mul=rng.uniform(0.62, 0.92))
 
-    for (cx, cy), (trunks, canopy, count) in sorted(chunks.items()):
+    for (cx, cy), (trunks, canopy, tree_count) in sorted(chunks.items()):
         trunk_obj = make_object(f"OW_TreeTrunks_C{cx}_{cy}", trunks.verts, trunks.faces,
                                 collection, ["OW_Trunk"], trunks.mats, smooth=True)
         canopy_obj = make_object(f"OW_TreeCanopies_C{cx}_{cy}", canopy.verts, canopy.faces,
@@ -3042,10 +3163,10 @@ def create_vegetation(collection, heights, biomes, slopes, settings, half, spaci
                 _apply_vertex_uvs(obj, builder.uvs)
                 obj["world_role"] = "vegetation"
                 obj["generated_by"] = GENERATOR_NAME
-                obj["tree_count"] = count
+                obj["tree_count"] = tree_count
                 obj["chunk"] = [cx, cy]
+    print(f"[Overworld] vegetação: {made} árvores, {details} detalhes de sub-bosque")
     return made
-
 
 def settlement_name(rng, used_names):
     for _ in range(100):
@@ -3654,7 +3775,8 @@ def create_settlement_walls(collection, stable_id, layout, cx, cy, heights, sett
     radius = layout["wall_radius"]
     gates = layout.get("gates", [])
     stone = wall_kind == "stone"
-    thickness = 1.2 if stone else 0.45
+    # v0.13.1: muralha mais grossa — a de 1,2 m sumia em vista rasante.
+    thickness = 1.7 if stone else 0.8
     material = "OW_Stone" if stone else "OW_Wood"
     verts, faces, mats = [], [], []
     steps = max(24, int(math.tau * radius * 1.1 / 3.0))
@@ -3683,9 +3805,22 @@ def create_settlement_walls(collection, stable_id, layout, cx, cy, heights, sett
             continue
         _add_segment_box(verts, faces, mats, p0, p1, thickness,
                          min(h0, h1) - 0.5, max(h0, h1) + height, 0)
+        # Ameias: blocos alternados no topo, legíveis de longe e de lado.
+        if stone and s % 2 == 0:
+            top = max(h0, h1) + height
+            q0 = (p0[0] + (p1[0] - p0[0]) * 0.22, p0[1] + (p1[1] - p0[1]) * 0.22)
+            q1 = (p0[0] + (p1[0] - p0[0]) * 0.78, p0[1] + (p1[1] - p0[1]) * 0.78)
+            _add_segment_box(verts, faces, mats, q0, q1, thickness * 0.92, top, top + 0.85, 0)
     if not verts:
         return None
+    # v0.13.1: origem no centro da cidade (vértices relativos). Antes a malha
+    # nascia com vértices em coordenadas do mundo e origem em (0,0,0): o Godot
+    # media distância/culling a partir da origem do mundo e a muralha sumia
+    # conforme a posição/ângulo da câmera.
+    verts = [(vx - cx, vy - cy, vz) for vx, vy, vz in verts]
     obj = make_object(f"{stable_id}_Walls_{wall_kind}", verts, faces, collection, [material])
+    if obj is not None:
+        obj.location = (cx, cy, 0.0)
     if obj is None:
         return None
     assign_projected_uvs(obj, {0: BUILDING_TEXTURE_SPECS[material][1]}, "WallUV")
@@ -4891,7 +5026,7 @@ class OverworldGenSettings(bpy.types.PropertyGroup):
     road_texture_resolution: IntProperty(name="Resolução da textura", description="Resolução da textura de biomas, rios e estradas embutida no terreno", default=2048, min=512, max=4096, step=256)
     settlement_count: IntProperty(name="Quantidade de assentamentos", default=8, min=0, max=50)
     poi_count: IntProperty(name="Quantidade de pontos de interesse", default=24, min=0, max=250)
-    vegetation_density: FloatProperty(name="Densidade de árvores", default=0.55, min=0.0, max=1.0)
+    vegetation_density: FloatProperty(name="Densidade de árvores", default=0.8, min=0.0, max=1.0)
     export_river_sidecar: BoolProperty(name="Gravar JSON dos rios ao lado do .blend", default=True, description="Grava <arquivo>_rivers.json na pasta do .blend após gerar (se o arquivo já foi salvo)")
     generate_collision: BoolProperty(name="Gerar malha de colisão separada", default=True, description="Cria OW_Terrain-colonly como uma cópia sem materiais; confirme a convenção de importação no projeto Godot")
 

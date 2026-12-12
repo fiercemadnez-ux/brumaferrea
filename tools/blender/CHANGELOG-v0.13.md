@@ -38,3 +38,19 @@ que o Brumaférrea usa (`settlement_XX_building_NNN_tipo`, `OW_Terrain`,
 Substitua o arquivo do addon pela v0.13.0 (ou instale como addon novo no
 Blender: Edit → Preferences → Add-ons → Install). Mundos gerados com a
 v0.12 continuam abrindo; basta gerar de novo para ganhar as otimizações.
+
+## v0.13.1 — florestas densas e muralha estável
+
+- **Florestas densas**: a amostragem de árvores saiu da grade do terreno
+  (~43 m entre candidatos, ~330 árvores no mundo) para uma grade fina de
+  ~8 m com agrupamento em família no núcleo da mata e clareiras nas bordas.
+  Densidade padrão subiu de 0,55 para 0,8.
+- **Sub-bosque**: arbustos, mudas, pedras aflorando e troncos caídos
+  espalhados ao redor das árvores.
+- **Muralha**: origem no centro da cidade (antes vértices em coordenadas do
+  mundo com origem em 0,0,0 — o Godot media culling/distância a partir da
+  origem do mundo e a muralha sumia conforme o ângulo), mais grossa
+  (1,7 m pedra / 0,8 m paliçada) e com ameias.
+- No jogo (`overworld.gd`), muralhas deixaram de ser tratadas como detalhe
+  de 135 m com fade: usam a distância de construção (420 m), sem fade e com
+  material de dois lados, como as casas.
