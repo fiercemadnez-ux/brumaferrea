@@ -4314,6 +4314,16 @@ func _select_home(city_id: String, ordinal: int) -> String:
 			var fallback_id := str(home_id_value)
 			if fallback_id != reserved_player_home_id:
 				available_home_ids.append(fallback_id)
+	if available_home_ids.is_empty():
+		# Cidade cuja única casa é a reservada ao jogador (ou só tem correio):
+		# moradores ganham casas virtuais em vez de índice -1.
+		_ensure_virtual_homes(city_id, true)
+		for home_id_value in city["house_ids"]:
+			var virtual_id := str(home_id_value)
+			if virtual_id != reserved_player_home_id and bool(houses.get(virtual_id, {}).get("virtual", false)):
+				available_home_ids.append(virtual_id)
+	if available_home_ids.is_empty():
+		return ""
 	# Os dois primeiros habitantes partilham uma residência; os seguintes usam
 	# as demais casas sem ocupar a residência reservada ao jogador.
 	var slot := 0 if ordinal <= 1 else ordinal - 1
@@ -4575,11 +4585,14 @@ func _point_overlaps_building_footprint(point: Vector3, building: Dictionary, ma
 	return point.x >= bounds.position.x - margin and point.x <= bounds.end.x + margin and point.z >= bounds.position.z - margin and point.z <= bounds.end.z + margin
 
 
-func _ensure_virtual_homes(city_id: String) -> void:
+func _ensure_virtual_homes(city_id: String, force: bool = false) -> void:
 	var city: Dictionary = cities[city_id]
 	var existing_homes: Array = city["house_ids"]
-	if not existing_homes.is_empty():
+	if not existing_homes.is_empty() and not force:
 		return
+	for home_id_value in existing_homes:
+		if bool(houses.get(str(home_id_value), {}).get("virtual", false)):
+			return
 	var center: Vector3 = city["center"]
 	for i in 8:
 		var angle := TAU * float(i) / 8.0
