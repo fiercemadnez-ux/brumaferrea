@@ -1,7 +1,5 @@
 extends Node3D
-# Mundo aberto (criado pelo jogo ao começar uma partida): gera o mundo procedural
-# (scripts/procedural_world.gd) e põe monstros, NPCs e a entrada da cripta.
-# O overworld.glb antigo foi aposentado: binário via Git LFS chegava corrompido.
+# Mundo aberto (criado pelo jogo ao começar uma partida): carrega o overworld.glb e põe monstros, NPCs e a entrada da cripta.
 # Nomes dos objetos do mapa (no Blender ou no glb) mandam no que nasce onde:
 #   spawn_rato, spawn_esqueleto, spawn_orc (com ou sem número no fim) -> ponto de spawn de monstro
 #   npc_ferreiro, npc_guarda, npc_mercador, npc_curandeira, npc_aldeao -> NPC
@@ -13,11 +11,6 @@ extends Node3D
 # Sem entrada_cripta, coloca uma longe do início.
 
 const MAP_PATH := "res://assets/world/overworld.glb"
-# true: mundo procedural por semente (padrão). false: volta ao overworld.glb,
-# se o arquivo existir e estiver íntegro na máquina.
-const USE_PROCEDURAL_WORLD := true
-const PROCEDURAL_WORLD_SEED := 16983215
-const PROCEDURAL_WORLD_SCRIPT := preload("res://scripts/procedural_world.gd")
 const NPC_SCENE := "res://scenes/npc.tscn"
 const NPC_SOCIETY_SCRIPT := preload("res://scripts/npc_society.gd")
 const REGIONAL_THREATS_SCRIPT := preload("res://scripts/regional_threats.gd")
@@ -278,12 +271,7 @@ func open(g) -> void:
 	_npc_scene = load(NPC_SCENE)
 	_make_sky_and_sun()
 	_make_prompt()
-	if USE_PROCEDURAL_WORLD:
-		_map = PROCEDURAL_WORLD_SCRIPT.new()
-		_map.name = "MundoProcedural"
-		add_child(_map)
-		_map.generate(PROCEDURAL_WORLD_SEED)
-	elif ResourceLoader.exists(MAP_PATH):
+	if ResourceLoader.exists(MAP_PATH):
 		_map = load(MAP_PATH).instantiate()
 		add_child(_map)
 	else:

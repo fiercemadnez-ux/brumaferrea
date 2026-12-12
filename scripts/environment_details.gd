@@ -140,13 +140,6 @@ func _load_green_mask() -> void:
 	# suffix changes when the Blender world is regenerated, so a fixed numeric
 	# filename becomes stale even when the new terrain albedo is present.
 	_green_mask = null
-	# Mundo procedural fornece a própria máscara, coerente com o terreno gerado;
-	# a textura do antigo overworld.glb não corresponde mais ao mapa.
-	var map_root: Node = _world.get("_map") if _world != null else null
-	if map_root != null and map_root.has_method("get_green_mask_image"):
-		_green_mask = map_root.call("get_green_mask_image")
-		if _green_mask != null:
-			return
 	var terrain := _find_terrain_mesh(_world)
 	if terrain != null and terrain.mesh != null:
 		for surface_index in range(terrain.mesh.get_surface_count()):

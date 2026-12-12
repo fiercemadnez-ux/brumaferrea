@@ -6,9 +6,7 @@ const GAME_NAME := "Os Cânticos dos Sete: Brumaférrea"
 const PLAYER_SCENE := "res://scenes/player.tscn"
 const ENEMY_SCENE := "res://scenes/enemy.tscn"
 const OVERWORLD_SCRIPT := "res://scripts/overworld.gd"
-# Mundo procedural por semente (substitui o overworld.glb aposentado).
-const PROCEDURAL_WORLD_SCRIPT := preload("res://scripts/procedural_world.gd")
-const PROCEDURAL_WORLD_SEED := 16983215
+const OVERWORLD_SCENE := "res://assets/world/overworld.glb"
 const MENU_MOUNTAIN_FOCUS := Vector3(130.2, 101.4, 286.5)
 const MENU_CAMERA_ORIGIN := Vector3(148.0, 92.0, 570.0)
 const COMPASS_SCRIPT := "res://scripts/compass.gd"
@@ -839,16 +837,20 @@ func _show_menu() -> void:
 func _ensure_menu_landscape() -> void:
 	if is_instance_valid(menu_landscape_root):
 		return
+	var packed_world := load(OVERWORLD_SCENE) as PackedScene
+	if packed_world == null:
+		push_warning("Não foi possível carregar a paisagem de Brumaférrea para o menu.")
+		return
 	menu_landscape_root = Node3D.new()
 	menu_landscape_root.name = "BrumaferreaMenuLandscape"
 	add_child(menu_landscape_root)
-	var landscape = PROCEDURAL_WORLD_SCRIPT.new()
-	landscape.name = "ProceduralOverworldLandscape"
-	menu_landscape_root.add_child(landscape)
-	landscape.generate(PROCEDURAL_WORLD_SEED)
-	# Câmera do menu sobrevoa a primeira cidade do mundo gerado.
-	if not landscape.settlement_positions.is_empty():
-		var home: Vector3 = landscape.settlement_positions[0]
+	var landscape := packed_world.instantiate() as Node3D
+	if landscape != null:
+		landscape.name = "ExistingOverworldLandscape"
+		menu_landscape_root.add_child(landscape)
+	# Câmera do menu sobrevoa a primeira cidade do mapa.
+	var home := _first_settlement_position(landscape)
+	if home != Vector3.INF:
 		menu_mountain_focus = home + Vector3(0.0, 10.0, 0.0)
 		menu_camera_origin = home + Vector3(105.0, 58.0, 165.0)
 
@@ -892,6 +894,21 @@ func _ensure_menu_landscape() -> void:
 	menu_camera.look_at(menu_mountain_focus, Vector3.UP)
 	menu_camera.make_current()
 	menu_elapsed = 0.0
+
+
+func _first_settlement_position(node: Node) -> Vector3:
+	if node == null:
+		return Vector3.INF
+	var regex := RegEx.new()
+	regex.compile("(?i)(?:^|_)settlement_01(?:_|$)")
+	var walk: Array[Node] = [node]
+	while not walk.is_empty():
+		var current: Node = walk.pop_back()
+		if current is Node3D and regex.search(str(current.name)) != null:
+			return (current as Node3D).global_position
+		for child in current.get_children():
+			walk.append(child)
+	return Vector3.INF
 
 
 func _update_menu_camera(delta: float) -> void:
@@ -1655,13 +1672,15 @@ func _build_character_map() -> void:
 	_character_map_world_root = Node3D.new()
 	_character_map_world_root.name = "CharacterCreationMapWorld"
 	_character_map_viewport.add_child(_character_map_world_root)
-	var world_scene = PROCEDURAL_WORLD_SCRIPT.new()
-	world_scene.name = "BrumaferreaMapModel"
-	_character_map_world_root.add_child(world_scene)
-	world_scene.generate(PROCEDURAL_WORLD_SEED)
-	_character_homeable_settlement_ids.clear()
-	_collect_character_homeable_settlements(world_scene)
-	_collect_character_settlements(world_scene)
+	var packed_world := load(OVERWORLD_SCENE) as PackedScene
+	if packed_world != null:
+		var world_scene := packed_world.instantiate() as Node3D
+		if world_scene != null:
+			world_scene.name = "BrumaferreaMapModel"
+			_character_map_world_root.add_child(world_scene)
+			_character_homeable_settlement_ids.clear()
+			_collect_character_homeable_settlements(world_scene)
+			_collect_character_settlements(world_scene)
 
 	var sun := DirectionalLight3D.new()
 	sun.name = "CharacterMapSun"
@@ -1732,9 +1751,9 @@ func _collect_character_settlements(node: Node) -> void:
 	for child in node.get_children():
 		if child is Node3D:
 			var marker_name := str(child.name)
-			if marker_name.to_lower().begins_with("settlement_"):
+			if marker_name.to_lower().contains("settlement_"):
 				var marker_regex := RegEx.new()
-				marker_regex.compile("(?i)^settlement_(\\d+)(?:[_ ]+(.*))?$")
+				marker_regex.compile("(?i)(?:^|_)settlement_(\\d+)(?:[_ ]+(.*))?$")
 				var found := marker_regex.search(marker_name)
 				if found != null:
 					var number := found.get_string(1)
