@@ -113,11 +113,11 @@ const FIST_RIGHT_MARGIN := -5.0
 const SWORD_RIGHT_MARGIN := -5.0
 const FIST_IDLE := "res://assets/player/weapons/fist/fist/0-0.PNG"
 const FIST_SWING := [
-	"res://assets/player/weapons/fist/fist/2-0.PNG",
-	"res://assets/player/weapons/fist/fist/2-1.PNG",
-	"res://assets/player/weapons/fist/fist/2-2.PNG",
-	"res://assets/player/weapons/fist/fist/2-3.PNG",
-	"res://assets/player/weapons/fist/fist/2-4.PNG"
+	"res://assets/player/weapons/fist/fist/1-0.PNG",
+	"res://assets/player/weapons/fist/fist/1-1.PNG",
+	"res://assets/player/weapons/fist/fist/1-2.PNG",
+	"res://assets/player/weapons/fist/fist/1-3.PNG",
+	"res://assets/player/weapons/fist/fist/1-4.PNG"
 ]
 const SWORD_IDLE := "res://assets/player/weapons/swords/sword/0-0.PNG"
 const SWORD_SWING := [
@@ -137,11 +137,11 @@ const AXE_RIGHT_MARGIN := -5.0
 const SPEAR_RIGHT_MARGIN := -5.0
 const DAGGER_IDLE := "res://assets/player/weapons/dagger/0-0.PNG"
 const DAGGER_SWING := [
-	"res://assets/player/weapons/dagger/6-0.PNG",
-	"res://assets/player/weapons/dagger/6-1.PNG",
-	"res://assets/player/weapons/dagger/6-2.PNG",
-	"res://assets/player/weapons/dagger/6-3.PNG",
-	"res://assets/player/weapons/dagger/6-4.PNG"
+	"res://assets/player/weapons/dagger/2-0.PNG",
+	"res://assets/player/weapons/dagger/2-1.PNG",
+	"res://assets/player/weapons/dagger/2-2.PNG",
+	"res://assets/player/weapons/dagger/2-3.PNG",
+	"res://assets/player/weapons/dagger/2-4.PNG"
 ]
 const AXE_IDLE := "res://assets/player/weapons/axe/0-0.PNG"
 const AXE_SWING := [

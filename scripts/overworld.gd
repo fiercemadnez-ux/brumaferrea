@@ -19,20 +19,21 @@ const PROCEDURAL_INTERIOR_SCRIPT := preload("res://scripts/procedural_interior.g
 const WORLD_RESOURCE_SCRIPT := preload("res://scripts/world_resource.gd")
 const RESOURCE_CATALOG := preload("res://scripts/resource_catalog.gd")
 const WORLD_NAMES := preload("res://scripts/world_names.gd")
-# Cavalos originais do Daggerfall (TEXTURE.201), extraídos com a paleta ART_PAL.COL.
-# O castanho é usado nas montarias para combinar com o sprite de primeira pessoa MRED00I0.
+# Sprites de cavalo em SVG (gerados para substituir os frames TEXTURE.201 do
+# Daggerfall, que não estavam no repositório). O castanho é usado nas montarias
+# para combinar com o sprite de primeira pessoa MRED00I0.
 const HORSE_WORLD_FRAMES_BROWN := [
-	preload("res://assets/world/animals/horses/TEXTURE201_record00_frame00.png"),
-	preload("res://assets/world/animals/horses/TEXTURE201_record00_frame01.png"),
-	preload("res://assets/world/animals/horses/TEXTURE201_record00_frame02.png"),
-	preload("res://assets/world/animals/horses/TEXTURE201_record00_frame03.png")
+	preload("res://assets/world/animals/horses/TEXTURE201_record00_frame00.svg"),
+	preload("res://assets/world/animals/horses/TEXTURE201_record00_frame01.svg"),
+	preload("res://assets/world/animals/horses/TEXTURE201_record00_frame02.svg"),
+	preload("res://assets/world/animals/horses/TEXTURE201_record00_frame03.svg")
 ]
 # Segunda pelagem preservada para futura variação de cavalos e NPCs montados.
 const HORSE_WORLD_FRAMES_GRAY := [
-	preload("res://assets/world/animals/horses/TEXTURE201_record01_frame00.png"),
-	preload("res://assets/world/animals/horses/TEXTURE201_record01_frame01.png"),
-	preload("res://assets/world/animals/horses/TEXTURE201_record01_frame02.png"),
-	preload("res://assets/world/animals/horses/TEXTURE201_record01_frame03.png")
+	preload("res://assets/world/animals/horses/TEXTURE201_record01_frame00.svg"),
+	preload("res://assets/world/animals/horses/TEXTURE201_record01_frame01.svg"),
+	preload("res://assets/world/animals/horses/TEXTURE201_record01_frame02.svg"),
+	preload("res://assets/world/animals/horses/TEXTURE201_record01_frame03.svg")
 ]
 const MAX_ALIVE_PER_SPAWN := 2
 const MAX_NEARBY_ENEMIES := 8
