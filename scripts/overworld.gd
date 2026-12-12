@@ -2493,6 +2493,12 @@ func _add_collision(node: Node) -> void:
 			_ensure_stream_collision(mi)
 			continue
 		if _skip_collision(mi.name):
+			# Sem colisão não significa sem tratamento visual: a água do rio
+			# precisa do shader de correnteza mesmo fora do streaming físico.
+			# ("river" está em NO_COLLISION_WORDS, então este ramo é o único
+			# caminho que OW_RiverWater percorre aqui.)
+			if lower.contains("riverwater"):
+				_apply_river_shader(mi)
 			continue
 		if lower.contains("treetrunks"):
 			_ensure_stream_collision(mi)
@@ -2516,8 +2522,6 @@ func _add_collision(node: Node) -> void:
 			mi.visibility_range_end_margin = 16.0
 		# Fade por dithering evita que detalhes simplesmente apareçam/desapareçam.
 		mi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
-		if lower.contains("riverwater"):
-			_apply_river_shader(mi)
 		if lower.contains("building") or lower.contains("_walls_"):
 			# As superfícies de parede dos prédios e das muralhas devem
 			# continuar visíveis quando a câmera olha de lado; o limite de
