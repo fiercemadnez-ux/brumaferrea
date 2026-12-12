@@ -5,7 +5,8 @@ Projeto Godot 4.6. Abra esta pasta pelo `project.godot`.
 ## Sistema de NPCs incluído
 
 - Cada NPC tem um identificador persistente, nome, cidade natal/atual, profissão e residência.
-- As casas e edifícios são descobertos pelos nomes presentes em `assets/world/overworld.glb`.
+- O mundo aberto é procedural (`scripts/procedural_world.gd`, semente fixa): terreno, 28 cidades, 24 POIs, estradas e rios são gerados por código, sem depender do antigo `overworld.glb`. Veja `docs/mundo_procedural.md`.
+- As casas e edifícios são descobertos pelos nomes dos nós gerados (`proc_settlement_XX_building_NNN_<tipo>`).
 - Cada casa mantém uma lista de residentes; cada NPC recebe a lista de pessoas que moram com ele.
 - Os moradores têm rotinas básicas de trabalho, patrulha, circulação diurna e retorno noturno para casa.
 - Os vínculos são salvos em `user://npc_society_state.json`.
@@ -47,7 +48,7 @@ O pacote recebeu uma revisão estática; o motor Godot 4.6 não estava disponív
 - Ao rastrear uma missão, o mapa (M) mostra uma estrela dourada na zona de caça; quando o objetivo é concluído, ela aponta de volta para a cidade do contratante. O rastreamento pode ser removido no diário.
 - As entradas de cripta só aparecem no mapa depois de descobertas em exploração. O arco de entrada e sua etiqueta também deixam de aparecer à distância.
 
-**Limite atual do streaming:** o arquivo `overworld.glb` ainda é carregado como uma única cena e o terreno visual é uma única malha. Esta melhoria faz culling de renderização por edifício/marco e streaming de colisões/entidades, mas não descarrega o terreno distante da memória. Para streaming real de terreno em blocos, o addon Blender precisa exportar tiles de terreno separados.
+**Limite atual do streaming:** o terreno procedural é uma única malha (com colisão por heightmap). O culling de renderização por edifício/marco e o streaming de colisões/entidades continuam ativos, mas o terreno distante não é descarregado da memória.
 
 ## Spawn natural de inimigos e turnos da guarda
 

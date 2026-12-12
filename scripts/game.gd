@@ -6,7 +6,9 @@ const GAME_NAME := "Os Cânticos dos Sete: Brumaférrea"
 const PLAYER_SCENE := "res://scenes/player.tscn"
 const ENEMY_SCENE := "res://scenes/enemy.tscn"
 const OVERWORLD_SCRIPT := "res://scripts/overworld.gd"
-const OVERWORLD_SCENE := "res://assets/world/overworld.glb"
+# Mundo procedural por semente (substitui o overworld.glb aposentado).
+const PROCEDURAL_WORLD_SCRIPT := preload("res://scripts/procedural_world.gd")
+const PROCEDURAL_WORLD_SEED := 16983215
 const MENU_MOUNTAIN_FOCUS := Vector3(130.2, 101.4, 286.5)
 const MENU_CAMERA_ORIGIN := Vector3(148.0, 92.0, 570.0)
 const COMPASS_SCRIPT := "res://scripts/compass.gd"
@@ -186,6 +188,8 @@ var overlay_center: CenterContainer
 var menu_content: Control = null
 var menu_camera: Camera3D = null
 var menu_landscape_root: Node3D = null
+var menu_camera_origin := MENU_CAMERA_ORIGIN
+var menu_mountain_focus := MENU_MOUNTAIN_FOCUS
 var menu_environment: Environment = null
 var menu_elapsed := 0.0
 var msg_tween: Tween
@@ -835,18 +839,18 @@ func _show_menu() -> void:
 func _ensure_menu_landscape() -> void:
 	if is_instance_valid(menu_landscape_root):
 		return
-	var packed_world := load(OVERWORLD_SCENE) as PackedScene
-	if packed_world == null:
-		push_warning("Não foi possível carregar a paisagem de Brumaférrea para o menu.")
-		return
-
 	menu_landscape_root = Node3D.new()
 	menu_landscape_root.name = "BrumaferreaMenuLandscape"
 	add_child(menu_landscape_root)
-	var landscape := packed_world.instantiate() as Node3D
-	if landscape != null:
-		landscape.name = "ExistingOverworldLandscape"
-		menu_landscape_root.add_child(landscape)
+	var landscape = PROCEDURAL_WORLD_SCRIPT.new()
+	landscape.name = "ProceduralOverworldLandscape"
+	menu_landscape_root.add_child(landscape)
+	landscape.generate(PROCEDURAL_WORLD_SEED)
+	# Câmera do menu sobrevoa a primeira cidade do mundo gerado.
+	if not landscape.settlement_positions.is_empty():
+		var home: Vector3 = landscape.settlement_positions[0]
+		menu_mountain_focus = home + Vector3(0.0, 10.0, 0.0)
+		menu_camera_origin = home + Vector3(105.0, 58.0, 165.0)
 
 	# Luz separada da simulação do mundo: a cena do menu usa somente a paisagem estática.
 	var sun := DirectionalLight3D.new()
@@ -879,13 +883,13 @@ func _ensure_menu_landscape() -> void:
 
 	menu_camera = Camera3D.new()
 	menu_camera.name = "MountainTitleCamera"
-	menu_camera.position = MENU_CAMERA_ORIGIN
+	menu_camera.position = menu_camera_origin
 	menu_camera.fov = 42.0
 	menu_camera.near = 0.1
 	menu_camera.far = 3500.0
 	menu_camera.environment = menu_environment
 	menu_landscape_root.add_child(menu_camera)
-	menu_camera.look_at(MENU_MOUNTAIN_FOCUS, Vector3.UP)
+	menu_camera.look_at(menu_mountain_focus, Vector3.UP)
 	menu_camera.make_current()
 	menu_elapsed = 0.0
 
@@ -895,12 +899,12 @@ func _update_menu_camera(delta: float) -> void:
 		return
 	menu_elapsed += delta
 	# Deslocamento cinematográfico mínimo: a montanha permanece como foco, sem uma câmera parada.
-	menu_camera.position = MENU_CAMERA_ORIGIN + Vector3(
+	menu_camera.position = menu_camera_origin + Vector3(
 		sin(menu_elapsed * 0.055) * 7.0,
 		sin(menu_elapsed * 0.032) * 1.5,
 		cos(menu_elapsed * 0.043) * 4.0
 	)
-	menu_camera.look_at(MENU_MOUNTAIN_FOCUS, Vector3.UP)
+	menu_camera.look_at(menu_mountain_focus, Vector3.UP)
 
 
 func _dispose_menu_landscape() -> void:
@@ -1651,15 +1655,13 @@ func _build_character_map() -> void:
 	_character_map_world_root = Node3D.new()
 	_character_map_world_root.name = "CharacterCreationMapWorld"
 	_character_map_viewport.add_child(_character_map_world_root)
-	var packed_world := load(OVERWORLD_SCENE) as PackedScene
-	if packed_world != null:
-		var world_scene := packed_world.instantiate() as Node3D
-		if world_scene != null:
-			world_scene.name = "BrumaferreaMapModel"
-			_character_map_world_root.add_child(world_scene)
-			_character_homeable_settlement_ids.clear()
-			_collect_character_homeable_settlements(world_scene)
-			_collect_character_settlements(world_scene)
+	var world_scene = PROCEDURAL_WORLD_SCRIPT.new()
+	world_scene.name = "BrumaferreaMapModel"
+	_character_map_world_root.add_child(world_scene)
+	world_scene.generate(PROCEDURAL_WORLD_SEED)
+	_character_homeable_settlement_ids.clear()
+	_collect_character_homeable_settlements(world_scene)
+	_collect_character_settlements(world_scene)
 
 	var sun := DirectionalLight3D.new()
 	sun.name = "CharacterMapSun"

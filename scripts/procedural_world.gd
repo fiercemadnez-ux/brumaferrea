@@ -1,0 +1,959 @@
+extends Node3D
+
+# Mundo procedural de Brumaférrea.
+#
+# Substitui o overworld.glb (arquivo binário via Git LFS, que chegava
+# corrompido/ilegível em algumas máquinas) por um mundo gerado por código
+# a partir de uma semente. A mesma semente sempre gera o mesmo mundo, então
+# saves, casas, NPCs e missões continuam estáveis entre sessões.
+#
+# O gerador produz exatamente os contratos que o resto do jogo já espera
+# do GLB:
+#   - marcadores Node3D: settlement_XX, poi_XXX_<tipo>, inicio_jogador,
+#     spawn_<tipo>_N (ver overworld.gd::_collect_markers);
+#   - edifícios como MeshInstance3D únicos nomeados
+#     proc_settlement_XX_building_NNN_<tipo>, com a fachada no +Z local
+#     (ver npc_society.gd::_collect_buildings);
+#   - OW_Terrain (terreno), OW_Ocean (nível do mar), OW_Roads,
+#     OW_Landmark_XXX_<tipo> e OW_WitchHut.
+#
+# Tudo é determinístico: nenhum uso de randf() global, só o RNG da semente.
+
+const DEFAULT_SEED := 16983215
+const WORLD_HALF := 1800.0
+const TERRAIN_STEP := 15.0
+const SEA_LEVEL := 0.0
+const SETTLEMENT_COUNT := 28
+const POI_KINDS := [
+	"camp", "ruins", "shrine", "cave", "watchtower", "dungeon",
+	"ruins", "camp", "shrine", "watchtower", "dungeon", "ruins",
+	"camp", "cave", "cave", "watchtower", "ruins", "shrine",
+	"camp", "dungeon", "shrine", "cave", "dungeon", "watchtower",
+]
+
+var world_seed: int = DEFAULT_SEED
+var settlement_positions: Array[Vector3] = []
+var poi_positions: Array[Vector3] = []
+var building_count: int = 0
+
+var _rng := RandomNumberGenerator.new()
+var _noise_continent := FastNoiseLite.new()
+var _noise_detail := FastNoiseLite.new()
+var _noise_ridge := FastNoiseLite.new()
+var _noise_mountain_mask := FastNoiseLite.new()
+var _noise_moisture := FastNoiseLite.new()
+# Discos de aplainamento: {pos: Vector2, radius: float, height: float}
+var _flat_discs: Array[Dictionary] = []
+var _mat_vertex: StandardMaterial3D
+var _mat_lantern: StandardMaterial3D
+
+
+func generate(seed_value: int = DEFAULT_SEED) -> void:
+	world_seed = seed_value
+	_rng.seed = seed_value
+	_setup_noise()
+	_setup_materials()
+	_place_settlements()
+	_place_pois()
+	_place_witch_hut()
+	_build_terrain()
+	_build_ocean()
+	_build_roads()
+	_build_rivers()
+	for i in settlement_positions.size():
+		_build_settlement(i)
+	for i in poi_positions.size():
+		_build_poi(i)
+	_build_witch_hut()
+	_scatter_vegetation()
+	_place_markers()
+
+
+# ---------- Altura do terreno ----------
+
+func _setup_noise() -> void:
+	_noise_continent.seed = world_seed
+	_noise_continent.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	_noise_continent.frequency = 0.00045
+	_noise_continent.fractal_octaves = 4
+	_noise_detail.seed = world_seed + 101
+	_noise_detail.frequency = 0.0016
+	_noise_detail.fractal_octaves = 3
+	_noise_ridge.seed = world_seed + 202
+	_noise_ridge.frequency = 0.0009
+	_noise_ridge.fractal_type = FastNoiseLite.FRACTAL_RIDGED
+	_noise_ridge.fractal_octaves = 4
+	_noise_mountain_mask.seed = world_seed + 303
+	_noise_mountain_mask.frequency = 0.00028
+	_noise_moisture.seed = world_seed + 404
+	_noise_moisture.frequency = 0.0007
+
+
+func raw_height(x: float, z: float) -> float:
+	var base := 15.0 + _noise_continent.get_noise_2d(x, z) * 24.0 \
+		+ _noise_detail.get_noise_2d(x, z) * 6.0
+	var mask := clampf(_noise_mountain_mask.get_noise_2d(x, z) * 1.6, 0.0, 1.0)
+	var ridge := maxf(_noise_ridge.get_noise_2d(x, z), 0.0)
+	var mountains := ridge * ridge * 95.0 * mask
+	var dist := Vector2(x, z).length() / WORLD_HALF
+	var edge := smoothstep(0.60, 1.02, dist) * 60.0
+	return base + mountains - edge
+
+
+func height_at(x: float, z: float) -> float:
+	var h := raw_height(x, z)
+	for disc in _flat_discs:
+		var pos: Vector2 = disc["pos"]
+		var radius: float = disc["radius"]
+		var dx := x - pos.x
+		if dx > radius or dx < -radius:
+			continue
+		var dz := z - pos.y
+		if dz > radius or dz < -radius:
+			continue
+		var d := sqrt(dx * dx + dz * dz)
+		if d < radius:
+			var t := smoothstep(radius * 0.55, radius, d)
+			h = lerpf(float(disc["height"]), h, t)
+	return h
+
+
+func _slope_at(x: float, z: float) -> float:
+	var e := 18.0
+	var dx := raw_height(x + e, z) - raw_height(x - e, z)
+	var dz := raw_height(x, z + e) - raw_height(x, z - e)
+	return Vector2(dx, dz).length() / (2.0 * e)
+
+
+# ---------- Posicionamento de cidades e POIs ----------
+
+func _place_settlements() -> void:
+	# Grade 6x5 com jitter: garante distância mínima entre cidades e
+	# cobertura do mapa inteiro, como no mundo original.
+	var cells: Array[Vector2] = []
+	for row in 5:
+		for col in 6:
+			cells.append(Vector2(
+				-1500.0 + col * 500.0 + 250.0,
+				-1400.0 + row * 560.0 + 280.0))
+	# Embaralha com o RNG da semente (Fisher-Yates).
+	for i in range(cells.size() - 1, 0, -1):
+		var j := _rng.randi_range(0, i)
+		var tmp := cells[i]
+		cells[i] = cells[j]
+		cells[j] = tmp
+	for i in SETTLEMENT_COUNT:
+		var center := cells[i]
+		var best := center
+		var best_score := -1e9
+		for _try in 90:
+			var p := center + Vector2(
+				_rng.randf_range(-160.0, 160.0),
+				_rng.randf_range(-170.0, 170.0))
+			var h := raw_height(p.x, p.y)
+			if h < 4.0 or h > 42.0:
+				continue
+			var score := -absf(h - 16.0) * 2.0 - _slope_at(p.x, p.y) * 260.0 \
+				+ _noise_moisture.get_noise_2d(p.x, p.y) * 4.0
+			if score > best_score:
+				best_score = score
+				best = p
+		if best_score <= -1e8:
+			# Célula de canto pode cair no mar: procura terra firme em raio
+			# crescente, respeitando distância mínima das cidades já postas.
+			for _try in 600:
+				var p := center + Vector2(
+					_rng.randf_range(-470.0, 470.0),
+					_rng.randf_range(-470.0, 470.0))
+				if absf(p.x) > 1580.0 or absf(p.y) > 1580.0:
+					continue
+				var h := raw_height(p.x, p.y)
+				if h < 4.0 or h > 42.0:
+					continue
+				var too_close := false
+				for placed_city in settlement_positions:
+					if Vector2(placed_city.x, placed_city.z).distance_to(p) < 300.0:
+						too_close = true
+						break
+				if too_close:
+					continue
+				var score := -absf(h - 16.0) * 2.0 - _slope_at(p.x, p.y) * 260.0 \
+					- center.distance_to(p) * 0.05
+				if score > best_score:
+					best_score = score
+					best = p
+		var target_h := clampf(raw_height(best.x, best.y), 5.0, 38.0)
+		settlement_positions.append(Vector3(best.x, target_h, best.y))
+		_flat_discs.append({"pos": best, "radius": 150.0, "height": target_h})
+
+
+func _place_pois() -> void:
+	for i in POI_KINDS.size():
+		var kind: String = POI_KINDS[i]
+		var best := Vector2.ZERO
+		var best_score := -1e9
+		for _try in 220:
+			var p := Vector2(
+				_rng.randf_range(-1550.0, 1550.0),
+				_rng.randf_range(-1550.0, 1550.0))
+			var h := raw_height(p.x, p.y)
+			if h < 3.5 or h > 65.0:
+				continue
+			var ok := true
+			for s in settlement_positions:
+				if Vector2(s.x, s.z).distance_to(p) < 210.0:
+					ok = false
+					break
+			if not ok:
+				continue
+			for q in poi_positions:
+				if Vector2(q.x, q.z).distance_to(p) < 250.0:
+					ok = false
+					break
+			if not ok:
+				continue
+			var score := _rng.randf() * 10.0
+			if kind in ["cave", "dungeon", "watchtower"]:
+				score += h * 0.35
+			if kind in ["camp", "shrine"]:
+				score -= absf(h - 14.0) * 0.4
+			if score > best_score:
+				best_score = score
+				best = p
+		var target_h := clampf(raw_height(best.x, best.y), 4.0, 60.0)
+		poi_positions.append(Vector3(best.x, target_h, best.y))
+		_flat_discs.append({"pos": best, "radius": 70.0, "height": target_h})
+
+
+# ---------- Terreno, oceano, estradas, rios ----------
+
+func _terrain_color(x: float, z: float, h: float, slope: float) -> Color:
+	var moisture := _noise_moisture.get_noise_2d(x, z) * 0.5 + 0.5
+	var c: Color
+	if h < 1.2:
+		c = Color(0.76, 0.70, 0.50)  # areia
+	elif h < 34.0:
+		c = Color(0.42, 0.55, 0.22).lerp(Color(0.15, 0.36, 0.17), moisture)
+		var patch := _noise_detail.get_noise_2d(x * 0.35, z * 0.35) * 0.5 + 0.5
+		c = c.lerp(Color(0.55, 0.52, 0.26), patch * 0.28)
+	elif h < 58.0:
+		c = Color(0.42, 0.44, 0.30).lerp(Color(0.30, 0.34, 0.24), moisture)
+	else:
+		c = Color(0.48, 0.46, 0.44)
+	if slope > 0.55:
+		c = c.lerp(Color(0.45, 0.42, 0.40), clampf((slope - 0.55) * 1.6, 0.0, 0.85))
+	if h > 78.0:
+		c = c.lerp(Color(0.92, 0.94, 0.97), clampf((h - 78.0) / 18.0, 0.0, 1.0))
+	var jitter := 0.94 + _noise_detail.get_noise_2d(x * 3.1, z * 3.1) * 0.06
+	return Color(c.r * jitter, c.g * jitter, c.b * jitter)
+
+
+func _build_terrain() -> void:
+	var n := int(WORLD_HALF * 2.0 / TERRAIN_STEP)
+	var heights := PackedFloat32Array()
+	heights.resize((n + 1) * (n + 1))
+	for j in n + 1:
+		for i in n + 1:
+			var x := -WORLD_HALF + i * TERRAIN_STEP
+			var z := -WORLD_HALF + j * TERRAIN_STEP
+			heights[j * (n + 1) + i] = height_at(x, z)
+	var colors: Array[Color] = []
+	colors.resize((n + 1) * (n + 1))
+	for j in n + 1:
+		for i in n + 1:
+			var x := -WORLD_HALF + i * TERRAIN_STEP
+			var z := -WORLD_HALF + j * TERRAIN_STEP
+			var hx := heights[j * (n + 1) + mini(i + 1, n)] - heights[j * (n + 1) + maxi(i - 1, 0)]
+			var hz := heights[mini(j + 1, n) * (n + 1) + i] - heights[maxi(j - 1, 0) * (n + 1) + i]
+			var slope := Vector2(hx, hz).length() / (2.0 * TERRAIN_STEP)
+			colors[j * (n + 1) + i] = _terrain_color(x, z, heights[j * (n + 1) + i], slope)
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for j in n:
+		for i in n:
+			var x0 := -WORLD_HALF + i * TERRAIN_STEP
+			var z0 := -WORLD_HALF + j * TERRAIN_STEP
+			var a := Vector3(x0, heights[j * (n + 1) + i], z0)
+			var b := Vector3(x0 + TERRAIN_STEP, heights[j * (n + 1) + i + 1], z0)
+			var c := Vector3(x0 + TERRAIN_STEP, heights[(j + 1) * (n + 1) + i + 1], z0 + TERRAIN_STEP)
+			var d := Vector3(x0, heights[(j + 1) * (n + 1) + i], z0 + TERRAIN_STEP)
+			var ca := colors[j * (n + 1) + i]
+			var cb := colors[j * (n + 1) + i + 1]
+			var cc := colors[(j + 1) * (n + 1) + i + 1]
+			var cd := colors[(j + 1) * (n + 1) + i]
+			for pair in [[a, ca], [b, cb], [d, cd], [b, cb], [c, cc], [d, cd]]:
+				st.set_color(pair[1])
+				st.add_vertex(pair[0])
+	st.generate_normals()
+	var mesh := st.commit()
+	mesh.surface_set_material(0, _mat_vertex)
+	var mi := MeshInstance3D.new()
+	mi.name = "OW_Terrain"
+	mi.mesh = mesh
+	mi.set_meta("skip_collision", true)
+	add_child(mi)
+	# Colisão por heightmap: muito mais barata que trimesh de 115 mil triângulos.
+	var shape := HeightMapShape3D.new()
+	shape.map_width = n + 1
+	shape.map_depth = n + 1
+	shape.map_data = heights
+	var body := StaticBody3D.new()
+	body.name = "OW_TerrainCollision"
+	var col := CollisionShape3D.new()
+	col.shape = shape
+	col.scale = Vector3(TERRAIN_STEP, 1.0, TERRAIN_STEP)
+	body.add_child(col)
+	add_child(body)
+
+
+
+func _build_ocean() -> void:
+	var mi := MeshInstance3D.new()
+	mi.name = "OW_Ocean"
+	var plane := PlaneMesh.new()
+	plane.size = Vector2(WORLD_HALF * 3.2, WORLD_HALF * 3.2)
+	mi.mesh = plane
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.10, 0.28, 0.45, 0.82)
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.roughness = 0.25
+	mi.material_override = mat
+	mi.position.y = SEA_LEVEL
+	add_child(mi)
+
+
+func _ribbon(points: Array[Vector3], width: float, color: Color, lift: float, min_y: float) -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	_ribbon_into(st, points, width, color, lift, min_y)
+	st.generate_normals()
+	var mesh := st.commit()
+	if mesh != null and mesh.get_surface_count() > 0:
+		mesh.surface_set_material(0, _mat_vertex)
+	return mesh
+
+
+func _ribbon_into(st: SurfaceTool, points: Array[Vector3], width: float, color: Color, lift: float, min_y: float) -> void:
+	for i in points.size() - 1:
+		var p0 := points[i]
+		var p1 := points[i + 1]
+		var dir := (p1 - p0)
+		dir.y = 0.0
+		if dir.length_squared() < 0.01:
+			continue
+		dir = dir.normalized()
+		var side := Vector3(-dir.z, 0.0, dir.x) * width * 0.5
+		var y0 := maxf(height_at(p0.x, p0.z), min_y) + lift
+		var y1 := maxf(height_at(p1.x, p1.z), min_y) + lift
+		var a := Vector3(p0.x, y0, p0.z) - side
+		var b := Vector3(p0.x, y0, p0.z) + side
+		var c := Vector3(p1.x, y1, p1.z) + side
+		var d := Vector3(p1.x, y1, p1.z) - side
+		for p in [a, d, b, b, d, c]:
+			st.set_color(color)
+			st.add_vertex(p)
+
+
+func _build_roads() -> void:
+	# Árvore geradora mínima (Prim) ligando as 28 cidades + algumas
+	# ligações extras entre vizinhas, para a rede não ser um fio único.
+	var edges: Array[Vector2i] = []
+	var in_tree: Array[bool] = []
+	in_tree.resize(settlement_positions.size())
+	in_tree[0] = true
+	for _step in settlement_positions.size() - 1:
+		var best_d := 1e18
+		var best_pair := Vector2i.ZERO
+		for a in settlement_positions.size():
+			if not in_tree[a]:
+				continue
+			for b in settlement_positions.size():
+				if in_tree[b]:
+					continue
+				var d := settlement_positions[a].distance_squared_to(settlement_positions[b])
+				if d < best_d:
+					best_d = d
+					best_pair = Vector2i(a, b)
+		edges.append(best_pair)
+		in_tree[best_pair.y] = true
+	for a in settlement_positions.size():
+		var nearest := -1
+		var nearest_d := 1e18
+		for b in settlement_positions.size():
+			if a == b:
+				continue
+			var d := settlement_positions[a].distance_squared_to(settlement_positions[b])
+			if d < nearest_d:
+				nearest_d = d
+				nearest = b
+		var pair := Vector2i(mini(a, nearest), maxi(a, nearest))
+		if not edges.has(pair):
+			edges.append(pair)
+	var mi := MeshInstance3D.new()
+	mi.name = "OW_Roads"
+	var road_st := SurfaceTool.new()
+	road_st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for e in edges:
+		var from := settlement_positions[e.x]
+		var to := settlement_positions[e.y]
+		var length := Vector2(from.x, from.z).distance_to(Vector2(to.x, to.z))
+		var segments := maxi(2, int(length / 26.0))
+		var points: Array[Vector3] = []
+		# Curva suave: ponto de controle deslocado perpendicularmente.
+		var mid := (from + to) * 0.5
+		var perp := Vector3(-(to.z - from.z), 0.0, to.x - from.x).normalized()
+		mid += perp * _rng.randf_range(-0.14, 0.14) * length
+		for s in segments + 1:
+			var t := float(s) / float(segments)
+			var p := from.lerp(mid, t).lerp(mid.lerp(to, t), t)
+			points.append(Vector3(p.x, 0.0, p.z))
+		_ribbon_into(road_st, points, 5.5, Color(0.55, 0.45, 0.32), 0.18, SEA_LEVEL + 0.25)
+	road_st.generate_normals()
+	var combined := road_st.commit()
+	combined.surface_set_material(0, _mat_vertex)
+	mi.mesh = combined
+	mi.set_meta("skip_collision", true)
+	add_child(mi)
+
+
+func _build_rivers() -> void:
+	# Rios descem o gradiente a partir de pontos altos até o mar.
+	var river_index := 0
+	for _attempt in 40:
+		if river_index >= 4:
+			break
+		var p := Vector2(_rng.randf_range(-1400.0, 1400.0), _rng.randf_range(-1400.0, 1400.0))
+		if raw_height(p.x, p.y) < 42.0:
+			continue
+		var points: Array[Vector3] = []
+		var current := p
+		for _step in 220:
+			points.append(Vector3(current.x, 0.0, current.y))
+			var h := height_at(current.x, current.y)
+			if h < SEA_LEVEL + 0.6:
+				break
+			var e := 14.0
+			var grad := Vector2(
+				height_at(current.x + e, current.y) - height_at(current.x - e, current.y),
+				height_at(current.x, current.y + e) - height_at(current.x, current.y - e))
+			if grad.length() < 0.001:
+				break
+			current -= grad.normalized() * 20.0
+			if current.length() > WORLD_HALF * 0.98:
+				break
+		if points.size() < 18:
+			continue
+		var mi := MeshInstance3D.new()
+		mi.name = "OW_River_%02d" % river_index
+		mi.mesh = _ribbon(points, 8.0, Color(0.16, 0.36, 0.55), 0.22, SEA_LEVEL + 0.05)
+		mi.set_meta("skip_collision", true)
+		add_child(mi)
+		river_index += 1
+
+
+# ---------- Construção de malhas (caixas, prismas, cones) ----------
+
+func _setup_materials() -> void:
+	_mat_vertex = StandardMaterial3D.new()
+	_mat_vertex.vertex_color_use_as_albedo = true
+	_mat_vertex.roughness = 0.92
+	_mat_lantern = StandardMaterial3D.new()
+	_mat_lantern.resource_name = "LanternGlow"
+	_mat_lantern.albedo_color = Color(0.95, 0.72, 0.38)
+	_mat_lantern.emission_enabled = true
+	_mat_lantern.emission = Color(1.0, 0.57, 0.24)
+	_mat_lantern.emission_energy_multiplier = 2.2
+
+
+func _quad(st: SurfaceTool, a: Vector3, b: Vector3, c: Vector3, d: Vector3, color: Color) -> void:
+	for p in [a, b, c, a, c, d]:
+		st.set_color(color)
+		st.add_vertex(p)
+
+
+func _tri(st: SurfaceTool, a: Vector3, b: Vector3, c: Vector3, color: Color) -> void:
+	for p in [a, b, c]:
+		st.set_color(color)
+		st.add_vertex(p)
+
+
+# Caixa alinhada aos eixos locais; a fachada do edifício é o lado +Z.
+func _box(st: SurfaceTool, center: Vector3, size: Vector3, color: Color) -> void:
+	var h := size * 0.5
+	var x0 := center.x - h.x
+	var x1 := center.x + h.x
+	var y0 := center.y - h.y
+	var y1 := center.y + h.y
+	var z0 := center.z - h.z
+	var z1 := center.z + h.z
+	_quad(st, Vector3(x0, y0, z1), Vector3(x1, y0, z1), Vector3(x1, y1, z1), Vector3(x0, y1, z1), color)  # frente +Z
+	_quad(st, Vector3(x1, y0, z0), Vector3(x0, y0, z0), Vector3(x0, y1, z0), Vector3(x1, y1, z0), color)  # trás
+	_quad(st, Vector3(x1, y0, z1), Vector3(x1, y0, z0), Vector3(x1, y1, z0), Vector3(x1, y1, z1), color)  # direita
+	_quad(st, Vector3(x0, y0, z0), Vector3(x0, y0, z1), Vector3(x0, y1, z1), Vector3(x0, y1, z0), color)  # esquerda
+	_quad(st, Vector3(x0, y1, z1), Vector3(x1, y1, z1), Vector3(x1, y1, z0), Vector3(x0, y1, z0), color)  # topo
+	_quad(st, Vector3(x0, y0, z0), Vector3(x1, y0, z0), Vector3(x1, y0, z1), Vector3(x0, y0, z1), color)  # base
+
+
+# Telhado de duas águas com cumeeira no eixo X.
+func _roof(st: SurfaceTool, center: Vector3, width: float, depth: float, height: float, color: Color) -> void:
+	var x0 := center.x - width * 0.5
+	var x1 := center.x + width * 0.5
+	var z0 := center.z - depth * 0.5
+	var z1 := center.z + depth * 0.5
+	var y0 := center.y
+	var y1 := center.y + height
+	_quad(st, Vector3(x0, y0, z1), Vector3(x1, y0, z1), Vector3(x1, y1, center.z), Vector3(x0, y1, center.z), color)
+	_quad(st, Vector3(x1, y0, z0), Vector3(x0, y0, z0), Vector3(x0, y1, center.z), Vector3(x1, y1, center.z), color)
+	_tri(st, Vector3(x1, y0, z1), Vector3(x1, y0, z0), Vector3(x1, y1, center.z), color)
+	_tri(st, Vector3(x0, y0, z0), Vector3(x0, y0, z1), Vector3(x0, y1, center.z), color)
+
+
+func _cone(st: SurfaceTool, base_center: Vector3, radius: float, height: float, color: Color, segments: int = 7) -> void:
+	var apex := base_center + Vector3(0.0, height, 0.0)
+	for i in segments:
+		var a0 := TAU * float(i) / float(segments)
+		var a1 := TAU * float(i + 1) / float(segments)
+		var p0 := base_center + Vector3(cos(a0) * radius, 0.0, sin(a0) * radius)
+		var p1 := base_center + Vector3(cos(a1) * radius, 0.0, sin(a1) * radius)
+		_tri(st, p0, p1, apex, color)
+
+
+func _cylinder(st: SurfaceTool, base_center: Vector3, radius: float, height: float, color: Color, segments: int = 8) -> void:
+	for i in segments:
+		var a0 := TAU * float(i) / float(segments)
+		var a1 := TAU * float(i + 1) / float(segments)
+		var p0 := base_center + Vector3(cos(a0) * radius, 0.0, sin(a0) * radius)
+		var p1 := base_center + Vector3(cos(a1) * radius, 0.0, sin(a1) * radius)
+		_quad(st, p0, p1, p1 + Vector3(0, height, 0), p0 + Vector3(0, height, 0), color)
+		_tri(st, base_center + Vector3(0, height, 0), p0 + Vector3(0, height, 0), p1 + Vector3(0, height, 0), color)
+
+
+# ---------- Edifícios ----------
+
+const WALL_COLORS := [
+	Color(0.74, 0.62, 0.46), Color(0.68, 0.54, 0.40), Color(0.78, 0.70, 0.56),
+	Color(0.62, 0.48, 0.36), Color(0.70, 0.60, 0.50),
+]
+const ROOF_COLORS := [
+	Color(0.45, 0.24, 0.16), Color(0.38, 0.20, 0.14), Color(0.30, 0.26, 0.28),
+	Color(0.52, 0.34, 0.20), Color(0.24, 0.30, 0.26),
+]
+
+
+func _building_mesh(kind: String, rng: RandomNumberGenerator) -> ArrayMesh:
+	var w := rng.randf_range(6.0, 8.5)
+	var d := rng.randf_range(6.0, 8.0)
+	var wall_h := rng.randf_range(3.2, 4.2)
+	match kind:
+		"town_hall", "temple", "library":
+			w = rng.randf_range(11.0, 14.0); d = rng.randf_range(9.0, 12.0); wall_h = rng.randf_range(5.5, 7.0)
+		"inn":
+			w = rng.randf_range(10.0, 12.5); d = rng.randf_range(8.0, 10.0); wall_h = rng.randf_range(5.0, 6.5)
+		"shop", "workshop", "infirmary":
+			w = rng.randf_range(7.5, 10.0); d = rng.randf_range(7.0, 9.0); wall_h = rng.randf_range(3.8, 5.0)
+		"stable", "barn", "depot", "mill":
+			w = rng.randf_range(9.0, 12.0); d = rng.randf_range(7.0, 9.0); wall_h = rng.randf_range(3.6, 4.6)
+		"guard_post", "lookout":
+			w = rng.randf_range(4.5, 5.5); d = w; wall_h = rng.randf_range(6.5, 8.5)
+		"shelter", "ruin":
+			w = rng.randf_range(4.5, 6.5); d = rng.randf_range(4.5, 6.0); wall_h = rng.randf_range(2.4, 3.2)
+		"well":
+			w = 2.6; d = 2.6; wall_h = 1.1
+	var wall: Color = WALL_COLORS[rng.randi_range(0, WALL_COLORS.size() - 1)]
+	var roof_c: Color = ROOF_COLORS[rng.randi_range(0, ROOF_COLORS.size() - 1)]
+	if kind in ["temple", "library", "town_hall"]:
+		wall = Color(0.80, 0.76, 0.68)
+	if kind == "ruin":
+		wall = Color(0.55, 0.53, 0.50)
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	# Fundação de pedra um pouco enterrada: evita flutuar em terreno inclinado.
+	_box(st, Vector3(0, -0.7, 0), Vector3(w + 0.7, 1.6, d + 0.7), Color(0.48, 0.46, 0.44))
+	_box(st, Vector3(0, wall_h * 0.5, 0), Vector3(w, wall_h, d), wall)
+	if kind == "well":
+		_box(st, Vector3(-1.1, 1.5, 0), Vector3(0.28, 2.0, 0.28), Color(0.40, 0.30, 0.20))
+		_box(st, Vector3(1.1, 1.5, 0), Vector3(0.28, 2.0, 0.28), Color(0.40, 0.30, 0.20))
+		_roof(st, Vector3(0, 2.5, 0), 3.4, 3.4, 1.1, roof_c)
+	elif kind == "ruin":
+		# Sem telhado, paredes quebradas: blocos caídos ao lado.
+		_box(st, Vector3(w * 0.7, 0.4, d * 0.4), Vector3(1.4, 0.8, 1.1), wall)
+		_box(st, Vector3(-w * 0.65, 0.3, -d * 0.3), Vector3(1.0, 0.6, 1.3), wall)
+	elif kind in ["guard_post", "lookout"]:
+		_box(st, Vector3(0, wall_h + 0.35, 0), Vector3(w + 1.4, 0.7, d + 1.4), Color(0.42, 0.32, 0.22))
+		_cone(st, Vector3(0, wall_h + 0.7, 0), w * 0.85, 2.6, roof_c, 4)
+	elif kind == "mill":
+		_roof(st, Vector3(0, wall_h, 0), w + 1.0, d + 1.0, 2.6, roof_c)
+		# Pás do moinho na fachada.
+		var hub := Vector3(0, wall_h + 1.2, d * 0.5 + 0.9)
+		_box(st, hub, Vector3(0.5, 7.5, 0.22), Color(0.62, 0.54, 0.42))
+		_box(st, hub, Vector3(7.5, 0.5, 0.22), Color(0.62, 0.54, 0.42))
+	else:
+		_roof(st, Vector3(0, wall_h, 0), w + 1.1, d + 1.1, rng.randf_range(2.2, 3.4), roof_c)
+		if kind in ["house", "inn", "shop"]:
+			_box(st, Vector3(w * 0.30, wall_h + 1.6, 0), Vector3(0.8, 2.4, 0.8), Color(0.52, 0.44, 0.40))
+	# Porta na fachada (+Z).
+	if kind != "well":
+		_box(st, Vector3(0, 1.15, d * 0.5 + 0.06), Vector3(1.15, 2.3, 0.14), Color(0.30, 0.20, 0.13))
+		_box(st, Vector3(0, 2.45, d * 0.5 + 0.18), Vector3(1.7, 0.18, 0.55), Color(0.40, 0.30, 0.20))
+	st.generate_normals()
+	var mesh := st.commit()
+	mesh.surface_set_material(0, _mat_vertex)
+	# Segunda superfície: janelas e lanterna da porta (material LanternGlow,
+	# que o overworld.gd acende à noite).
+	if kind not in ["well", "ruin", "stable", "barn", "depot"]:
+		var glow := SurfaceTool.new()
+		glow.begin(Mesh.PRIMITIVE_TRIANGLES)
+		var win_y := minf(wall_h - 0.9, 2.1)
+		for sx in [-1.0, 1.0]:
+			_box(glow, Vector3(sx * w * 0.30, win_y, d * 0.5 + 0.05), Vector3(0.85, 1.0, 0.10), Color(1, 1, 1))
+			_box(glow, Vector3(sx * (w * 0.5 + 0.05), win_y, 0), Vector3(0.10, 1.0, 0.85), Color(1, 1, 1))
+		if wall_h > 4.6:
+			for sx in [-1.0, 1.0]:
+				_box(glow, Vector3(sx * w * 0.30, wall_h - 1.1, d * 0.5 + 0.05), Vector3(0.8, 0.95, 0.10), Color(1, 1, 1))
+		_box(glow, Vector3(0.95, 2.15, d * 0.5 + 0.28), Vector3(0.30, 0.42, 0.30), Color(1, 1, 1))
+		glow.generate_normals()
+		mesh = glow.commit(mesh)
+		mesh.surface_set_material(1, _mat_lantern)
+	return mesh
+
+
+func _settlement_composition(index: int, rng: RandomNumberGenerator) -> Array[String]:
+	# Toda cidade tem o essencial para a simulação social funcionar:
+	# estalagem (taverna), loja, oficina, estábulo, depósito, guarda e casas.
+	var kinds: Array[String] = ["inn", "shop", "workshop", "stable", "depot", "guard_post"]
+	if index == 0:
+		kinds.append_array(["town_hall", "temple", "library", "infirmary", "inn", "shop"])
+	else:
+		if rng.randf() < 0.45:
+			kinds.append("temple")
+		if rng.randf() < 0.35:
+			kinds.append("infirmary")
+		if rng.randf() < 0.30:
+			kinds.append("library")
+		if rng.randf() < 0.40:
+			kinds.append("mill")
+		if rng.randf() < 0.55:
+			kinds.append("barn")
+		if rng.randf() < 0.30:
+			kinds.append("inn")
+		if rng.randf() < 0.45:
+			kinds.append("shop")
+		if rng.randf() < 0.40:
+			kinds.append("workshop")
+		if rng.randf() < 0.50:
+			kinds.append("stable")
+	kinds.append("well")
+	kinds.append("lookout")
+	var houses := rng.randi_range(13, 19) if index > 0 else 22
+	for _i in houses:
+		kinds.append("house")
+	if rng.randf() < 0.35:
+		kinds.append("ruin")
+	if rng.randf() < 0.40:
+		kinds.append("shelter")
+	return kinds
+
+
+func _build_settlement(index: int) -> void:
+	var center := settlement_positions[index]
+	var rng := RandomNumberGenerator.new()
+	rng.seed = world_seed + 1000 + index * 77
+	var kinds := _settlement_composition(index, rng)
+	# Praça central.
+	var plaza := MeshInstance3D.new()
+	plaza.name = "proc_settlement_%02d_plaza" % (index + 1)
+	var pst := SurfaceTool.new()
+	pst.begin(Mesh.PRIMITIVE_TRIANGLES)
+	_cylinder(pst, Vector3.ZERO, 15.0, 0.22, Color(0.47, 0.42, 0.34), 18)
+	pst.generate_normals()
+	var plaza_mesh := pst.commit()
+	plaza_mesh.surface_set_material(0, _mat_vertex)
+	plaza.mesh = plaza_mesh
+	plaza.position = Vector3(center.x, center.y + 0.05, center.z)
+	plaza.set_meta("skip_collision", true)
+	add_child(plaza)
+	# Edifícios em anéis ao redor da praça, fachada voltada para o centro.
+	var placed: Array[Vector2] = []
+	var number := 0
+	for kind in kinds:
+		number += 1
+		var pos := Vector2.ZERO
+		var found := false
+		for _try in 60:
+			var angle := rng.randf() * TAU
+			var radius := rng.randf_range(21.0, 72.0)
+			if kind in ["town_hall", "temple", "library", "inn"]:
+				radius = rng.randf_range(20.0, 34.0)
+			if kind in ["stable", "barn", "mill", "lookout", "ruin"]:
+				radius = rng.randf_range(48.0, 80.0)
+			var candidate := Vector2(center.x, center.z) + Vector2(cos(angle), sin(angle)) * radius
+			var ok := true
+			for other in placed:
+				if other.distance_to(candidate) < 13.5:
+					ok = false
+					break
+			if ok:
+				pos = candidate
+				found = true
+				break
+		if not found:
+			continue
+		placed.append(pos)
+		var mi := MeshInstance3D.new()
+		mi.name = "proc_settlement_%02d_building_%03d_%s" % [index + 1, number, kind]
+		mi.mesh = _building_mesh(kind, rng)
+		var ground_y := height_at(pos.x, pos.y)
+		mi.position = Vector3(pos.x, ground_y - 0.15, pos.y)
+		# Fachada (+Z local) apontando para a praça.
+		var to_center := Vector2(center.x - pos.x, center.z - pos.y)
+		mi.rotation.y = atan2(to_center.x, to_center.y) + rng.randf_range(-0.12, 0.12)
+		add_child(mi)
+		building_count += 1
+	# Caminhos de terra da praça até a porta de cada edifício.
+	var path_st := SurfaceTool.new()
+	path_st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for pos in placed:
+		var from := Vector3(center.x, center.y + 0.30, center.z)
+		var to := Vector3(pos.x, height_at(pos.x, pos.y) + 0.30, pos.y)
+		var dir := (to - from)
+		dir.y = 0.0
+		if dir.length_squared() < 1.0:
+			continue
+		var side := Vector3(-dir.z, 0.0, dir.x).normalized() * 1.15
+		_quad(path_st, from - side, to - side, to + side, from + side, Color(0.52, 0.43, 0.31))
+	path_st.generate_normals()
+	var path_mesh := path_st.commit()
+	if path_mesh != null and path_mesh.get_surface_count() > 0:
+		path_mesh.surface_set_material(0, _mat_vertex)
+		var paths := MeshInstance3D.new()
+		paths.name = "proc_settlement_%02d_paths" % (index + 1)
+		paths.mesh = path_mesh
+		paths.set_meta("skip_collision", true)
+		add_child(paths)
+
+
+# ---------- POIs e casa da bruxa ----------
+
+func _poi_mesh(kind: String, rng: RandomNumberGenerator) -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var stone := Color(0.52, 0.50, 0.48)
+	var wood := Color(0.42, 0.32, 0.22)
+	match kind:
+		"camp":
+			for i in 3:
+				var a := TAU * float(i) / 3.0 + rng.randf_range(-0.3, 0.3)
+				var p := Vector3(cos(a) * 5.5, 0, sin(a) * 5.5)
+				_cone(st, p, 2.6, 2.8, Color(0.55, 0.46, 0.34), 6)
+			_cylinder(st, Vector3.ZERO, 1.1, 0.35, Color(0.25, 0.22, 0.20), 8)
+			_cone(st, Vector3(0, 0.3, 0), 0.55, 1.1, Color(0.95, 0.55, 0.18), 6)
+		"ruins":
+			for i in 6:
+				var a := TAU * float(i) / 6.0
+				var p := Vector3(cos(a) * 6.0, 0, sin(a) * 6.0)
+				_cylinder(st, p, 0.65, rng.randf_range(1.6, 4.6), stone, 7)
+			_box(st, Vector3(0, 0.35, 0), Vector3(7.0, 0.7, 7.0), stone)
+			_box(st, Vector3(2.5, 0.5, -2.0), Vector3(2.2, 1.0, 1.2), stone)
+		"shrine":
+			for i in 7:
+				var a := TAU * float(i) / 7.0
+				var p := Vector3(cos(a) * 4.6, 0, sin(a) * 4.6)
+				_box(st, p + Vector3(0, rng.randf_range(0.9, 1.5), 0), Vector3(1.1, rng.randf_range(1.8, 3.0), 0.8), stone)
+			_box(st, Vector3(0, 0.65, 0), Vector3(2.4, 1.3, 1.4), Color(0.62, 0.60, 0.56))
+		"cave", "dungeon":
+			# Maciço rochoso com boca escura; a entrada jogável da cripta é
+			# construída pelo overworld.gd no marcador do POI.
+			_cone(st, Vector3(0, 0, -2.5), 8.5, 9.0, Color(0.44, 0.42, 0.42), 8)
+			_box(st, Vector3(0, 1.9, 3.4), Vector3(3.4, 3.8, 1.2), Color(0.08, 0.08, 0.10))
+			_box(st, Vector3(-2.6, 2.2, 3.2), Vector3(1.2, 4.4, 1.4), stone)
+			_box(st, Vector3(2.6, 2.2, 3.2), Vector3(1.2, 4.4, 1.4), stone)
+			_box(st, Vector3(0, 4.6, 3.2), Vector3(6.4, 1.1, 1.4), stone)
+		"watchtower":
+			_cylinder(st, Vector3.ZERO, 3.0, 11.0, stone, 9)
+			_cylinder(st, Vector3(0, 11.0, 0), 3.9, 1.0, wood, 9)
+			_cone(st, Vector3(0, 12.0, 0), 4.2, 3.2, Color(0.38, 0.22, 0.15), 9)
+			_box(st, Vector3(0, 1.2, 2.95), Vector3(1.2, 2.4, 0.2), Color(0.25, 0.18, 0.12))
+	st.generate_normals()
+	var mesh := st.commit()
+	mesh.surface_set_material(0, _mat_vertex)
+	return mesh
+
+
+func _build_poi(index: int) -> void:
+	var pos := poi_positions[index]
+	var kind: String = POI_KINDS[index]
+	var rng := RandomNumberGenerator.new()
+	rng.seed = world_seed + 5000 + index * 131
+	var mi := MeshInstance3D.new()
+	mi.name = "OW_Landmark_%03d_%s" % [index + 1, kind]
+	mi.mesh = _poi_mesh(kind, rng)
+	mi.position = Vector3(pos.x, height_at(pos.x, pos.z) - 0.2, pos.z)
+	mi.rotation.y = rng.randf() * TAU
+	add_child(mi)
+
+
+var _witch_pos := Vector2(-900.0, 500.0)
+
+
+func _place_witch_hut() -> void:
+	# Cabana isolada em área de mata, longe das cidades.
+	var best := Vector2(-900.0, 500.0)
+	var best_score := -1e9
+	for _try in 300:
+		var p := Vector2(_rng.randf_range(-1500.0, 1500.0), _rng.randf_range(-1500.0, 1500.0))
+		var h := raw_height(p.x, p.y)
+		if h < 5.0 or h > 40.0:
+			continue
+		var min_city := 1e9
+		for s in settlement_positions:
+			min_city = minf(min_city, Vector2(s.x, s.z).distance_to(p))
+		if min_city < 260.0:
+			continue
+		var score := _noise_moisture.get_noise_2d(p.x, p.y) * 10.0 + minf(min_city, 700.0) * 0.01
+		if score > best_score:
+			best_score = score
+			best = p
+	_witch_pos = best
+	_flat_discs.append({"pos": best, "radius": 46.0, "height": clampf(raw_height(best.x, best.y), 5.0, 38.0)})
+
+
+func _build_witch_hut() -> void:
+	var best := _witch_pos
+	var rng := RandomNumberGenerator.new()
+	rng.seed = world_seed + 999
+	var mi := MeshInstance3D.new()
+	mi.name = "OW_WitchHut"
+	mi.mesh = _building_mesh("house", rng)
+	mi.position = Vector3(best.x, height_at(best.x, best.y) - 0.15, best.y)
+	mi.rotation.y = rng.randf() * TAU
+	add_child(mi)
+
+
+# ---------- Vegetação e rochas (MultiMesh) ----------
+
+func _tree_mesh() -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	_cylinder(st, Vector3.ZERO, 0.32, 2.6, Color(0.36, 0.26, 0.18), 6)
+	_cone(st, Vector3(0, 2.2, 0), 2.3, 4.6, Color(0.16, 0.36, 0.18), 7)
+	_cone(st, Vector3(0, 4.4, 0), 1.6, 3.6, Color(0.20, 0.42, 0.20), 7)
+	st.generate_normals()
+	var mesh := st.commit()
+	mesh.surface_set_material(0, _mat_vertex)
+	return mesh
+
+
+func _rock_mesh() -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	_box(st, Vector3(0, 0.55, 0), Vector3(1.9, 1.3, 1.5), Color(0.50, 0.49, 0.47))
+	_box(st, Vector3(0.7, 1.05, 0.2), Vector3(1.1, 0.9, 1.0), Color(0.56, 0.55, 0.52))
+	st.generate_normals()
+	var mesh := st.commit()
+	mesh.surface_set_material(0, _mat_vertex)
+	return mesh
+
+
+func _scatter_vegetation() -> void:
+	var tree_transforms: Array[Transform3D] = []
+	var rock_transforms: Array[Transform3D] = []
+	for _try in 26000:
+		if tree_transforms.size() >= 3200 and rock_transforms.size() >= 700:
+			break
+		var p := Vector2(_rng.randf_range(-1720.0, 1720.0), _rng.randf_range(-1720.0, 1720.0))
+		var h := height_at(p.x, p.y)
+		if h < 1.6 or h > 62.0:
+			continue
+		var near_city := false
+		for s in settlement_positions:
+			if Vector2(s.x, s.z).distance_to(p) < 92.0:
+				near_city = true
+				break
+		if near_city:
+			continue
+		var moisture := _noise_moisture.get_noise_2d(p.x, p.y) * 0.5 + 0.5
+		var slope := _slope_at(p.x, p.y)
+		if slope < 0.5 and _rng.randf() < moisture * 0.85 and tree_transforms.size() < 3200:
+			var scale := _rng.randf_range(0.8, 1.7)
+			var basis := Basis(Vector3.UP, _rng.randf() * TAU).scaled(Vector3.ONE * scale)
+			tree_transforms.append(Transform3D(basis, Vector3(p.x, h - 0.15, p.y)))
+		elif rock_transforms.size() < 700 and _rng.randf() < 0.10:
+			var scale := _rng.randf_range(0.7, 2.6)
+			var basis := Basis(Vector3.UP, _rng.randf() * TAU).scaled(Vector3(scale, scale * _rng.randf_range(0.6, 1.1), scale))
+			rock_transforms.append(Transform3D(basis, Vector3(p.x, h - 0.25, p.y)))
+	_add_multimesh("OW_Trees", _tree_mesh(), tree_transforms)
+	_add_multimesh("OW_Rocks", _rock_mesh(), rock_transforms)
+
+
+func _add_multimesh(node_name: String, mesh: ArrayMesh, transforms: Array[Transform3D]) -> void:
+	if transforms.is_empty():
+		return
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.mesh = mesh
+	mm.instance_count = transforms.size()
+	for i in transforms.size():
+		mm.set_instance_transform(i, transforms[i])
+	var mmi := MultiMeshInstance3D.new()
+	mmi.name = node_name
+	mmi.multimesh = mm
+	mmi.custom_aabb = AABB(Vector3(-WORLD_HALF, -30, -WORLD_HALF), Vector3(WORLD_HALF * 2, 220, WORLD_HALF * 2))
+	add_child(mmi)
+
+
+# ---------- Marcadores ----------
+
+func _marker(node_name: String, pos: Vector3) -> void:
+	var m := Node3D.new()
+	m.name = node_name
+	m.position = pos
+	add_child(m)
+
+
+func _place_markers() -> void:
+	for i in settlement_positions.size():
+		var s := settlement_positions[i]
+		_marker("settlement_%02d" % (i + 1), Vector3(s.x, height_at(s.x, s.z), s.z))
+	for i in poi_positions.size():
+		var p := poi_positions[i]
+		_marker("poi_%03d_%s" % [i + 1, POI_KINDS[i]], Vector3(p.x, height_at(p.x, p.z), p.z))
+	var home := settlement_positions[0]
+	_marker("inicio_jogador", Vector3(home.x, height_at(home.x, home.z), home.z + 10.0))
+	# Spawns de campo com os tipos que o overworld já conhece.
+	var spawn_kinds := ["rato", "lobo", "esqueleto", "orc", "aranha", "bandido"]
+	var placed := 0
+	for _try in 400:
+		if placed >= 42:
+			break
+		var p := Vector2(_rng.randf_range(-1600.0, 1600.0), _rng.randf_range(-1600.0, 1600.0))
+		var h := height_at(p.x, p.y)
+		if h < 2.5 or h > 70.0:
+			continue
+		var too_close := false
+		for s in settlement_positions:
+			if Vector2(s.x, s.z).distance_to(p) < 150.0:
+				too_close = true
+				break
+		if too_close:
+			continue
+		placed += 1
+		_marker("spawn_%s_%d" % [spawn_kinds[placed % spawn_kinds.size()], placed],
+			Vector3(p.x, h, p.y))
+
+
+# Máscara de vegetação para o environment_details.gd: verde onde há terra
+# baixa e úmida. u/v mapeiam [-WORLD_HALF, WORLD_HALF] em x/z.
+func get_green_mask_image() -> Image:
+	var size := 256
+	var image := Image.create(size, size, false, Image.FORMAT_RGBA8)
+	for py in size:
+		var z := -WORLD_HALF + (float(py) + 0.5) / float(size) * WORLD_HALF * 2.0
+		for px in size:
+			var x := -WORLD_HALF + (float(px) + 0.5) / float(size) * WORLD_HALF * 2.0
+			var h := raw_height(x, z)
+			var moisture := _noise_moisture.get_noise_2d(x, z) * 0.5 + 0.5
+			var green := 0.0
+			if h > 1.4 and h < 42.0:
+				green = clampf(0.35 + moisture * 0.65, 0.0, 1.0)
+			image.set_pixel(px, py, Color(0.1, green, 0.1, 1.0))
+	return image
