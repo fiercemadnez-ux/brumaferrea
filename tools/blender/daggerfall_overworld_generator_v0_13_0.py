@@ -1,4 +1,4 @@
-# Daggerfall Overworld Generator — v0.13.1
+# Daggerfall Overworld Generator — v0.13.2
 # Novidades em relação à v0.12.0 (pacote de desempenho/visual):
 #   * Atlas único das construções: 2 primitivas por casa (atlas + lanterna).
 #   * Janelas e lanternas como planos, não caixas completas.
@@ -13,7 +13,7 @@
 bl_info = {
     "name": "Procedural RPG Overworld Generator",
     "author": "Ravenhold / Custom",
-    "version": (0, 13, 1),
+    "version": (0, 13, 2),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > Overworld",
     "description": "Gera um overworld contínuo de RPG com relevo, biomas, rios, estradas, assentamentos e POIs (Daggerfall Overworld Generator v0.13.0)",
@@ -40,7 +40,7 @@ from mathutils import Vector, noise
 ROOT_COLLECTION = "Overworld_Generated"
 SEA_FLOOR_DEPTH = 32.0
 GENERATOR_NAME = "Procedural RPG Overworld Generator"
-GENERATOR_VERSION = "0.13.1"
+GENERATOR_VERSION = "0.13.2"
 METADATA_SCHEMA_VERSION = 4
 ROAD_MASK_ATTR = "OW_RoadMask"
 ROAD_COLOR = (0.30, 0.23, 0.15, 1)
@@ -100,7 +100,7 @@ RIVERBED_COLOR = (0.27, 0.23, 0.17)
 
 EXTRA_MATERIALS = {
     "OW_OceanWater": (0.055, 0.22, 0.32, 1),
-    "OW_RiverWater": (0.08, 0.31, 0.43, 1),  # legacy entry; river texture now uses RIVERBED_COLOR
+    "OW_RiverWater": (0.03, 0.23, 0.30, 0.88),  # água do rio: verde-azulada translúcida
     "OW_RoadDirt": (0.30, 0.23, 0.15, 1),
     "OW_WallPlaster": (0.55, 0.46, 0.34, 1),
     "OW_RoofThatch": (0.31, 0.19, 0.11, 1),
@@ -2532,19 +2532,44 @@ def append_ribbon(verts, faces, path_xy, elevation_fn, total_width, z_offset=0.2
 
 
 def build_river_mesh(rivers, heights, half, spacing, settings):
+    """Superfície da água com seção transversal de 7 pontos.
+
+    UV.x atravessa o rio (0..1) e UV.y cresce rio abaixo a cada ~12 m — o
+    contrato que o shader de correnteza do jogo usa para cor por profundidade,
+    espuma nas margens e fluxo. Antes era uma fita de 2 vértices com o
+    material do oceano: um mesh azul chapado por cima do canal.
+    """
     verts, faces, uvs = [], [], []
-
-    def elev(x, y):
-        return sample_terrain(heights, x, y, half, spacing)
-
+    across = (-1.0, -0.66, -0.33, 0.0, 0.33, 0.66, 1.0)
     for river in rivers:
         pts = river["points"]
         if len(pts) < 2:
             continue
-        coords = [(p[0], p[1]) for p in pts]
-        widths = [hw * 2.0 for hw in river["half_widths"]]
-        append_ribbon(verts, faces, coords, elev, settings.river_width, widths=widths,
-                      z_values=list(river["water_z"]), uvs=uvs)
+        start = len(verts)
+        travelled = 0.0
+        for index, point in enumerate(pts):
+            x, y = point[0], point[1]
+            if index == 0:
+                dx, dy = pts[1][0] - x, pts[1][1] - y
+            elif index == len(pts) - 1:
+                dx, dy = x - pts[index - 1][0], y - pts[index - 1][1]
+            else:
+                dx = pts[index + 1][0] - pts[index - 1][0]
+                dy = pts[index + 1][1] - pts[index - 1][1]
+                travelled += math.hypot(x - pts[index - 1][0], y - pts[index - 1][1])
+            length = math.hypot(dx, dy) or 1.0
+            px, py = -dy / length, dx / length
+            hw = river["half_widths"][index] * 0.98
+            water_z = river["water_z"][index]
+            for off in across:
+                verts.append((x + px * off * hw, y + py * off * hw,
+                              water_z + (1.0 - off * off) * 0.07))
+                uvs.append(((off + 1.0) * 0.5, travelled / 12.0))
+        for index in range(len(pts) - 1):
+            row = start + index * len(across)
+            nxt = row + len(across)
+            for k in range(len(across) - 1):
+                faces.append((row + k, nxt + k, nxt + k + 1, row + k + 1))
     return verts, faces, uvs
 
 
@@ -4397,10 +4422,10 @@ def build_world_objects(context, settings, data):
     if rivers:
         water_verts, water_faces, water_uvs = build_river_mesh(rivers, heights, half, spacing, settings)
         river_water = make_object("OW_RiverWater", water_verts, water_faces, water_col,
-                                  ["OW_OceanWater"], smooth=True)
+                                  ["OW_RiverWater"], smooth=True)
         if river_water:
             river_water["world_role"] = "river_water_surface"
-            river_water["water_material"] = "OW_OceanWater"
+            river_water["water_material"] = "OW_RiverWater"
             river_water["river_count"] = len(rivers)
 
     road_hash = PointHash(16.0)

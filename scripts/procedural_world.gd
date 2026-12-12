@@ -21,7 +21,7 @@ extends Node3D
 
 const DEFAULT_SEED := 16983215
 const WORLD_HALF := 1800.0
-const TERRAIN_STEP := 15.0
+const TERRAIN_STEP := 10.0
 const SEA_LEVEL := 0.0
 const SETTLEMENT_COUNT := 28
 const POI_KINDS := [
@@ -46,6 +46,11 @@ var _noise_moisture := FastNoiseLite.new()
 var _flat_discs: Array[Dictionary] = []
 var _mat_vertex: StandardMaterial3D
 var _mat_lantern: StandardMaterial3D
+# Rios planejados antes do terreno: o canal é escavado no height_at, então
+# terreno, colisão, estradas e vegetação enxergam o mesmo leito.
+var _rivers: Array[Dictionary] = []
+var _river_segs: Array[Dictionary] = []
+var _river_hash: Dictionary = {}  # Vector2i (célula de 64 m) -> Array[int]
 
 
 func generate(seed_value: int = DEFAULT_SEED) -> void:
@@ -56,6 +61,7 @@ func generate(seed_value: int = DEFAULT_SEED) -> void:
 	_place_settlements()
 	_place_pois()
 	_place_witch_hut()
+	_plan_rivers()
 	_build_terrain()
 	_build_ocean()
 	_build_roads()
@@ -100,7 +106,7 @@ func raw_height(x: float, z: float) -> float:
 	return base + mountains - edge
 
 
-func height_at(x: float, z: float) -> float:
+func _base_height(x: float, z: float) -> float:
 	var h := raw_height(x, z)
 	for disc in _flat_discs:
 		var pos: Vector2 = disc["pos"]
@@ -116,6 +122,63 @@ func height_at(x: float, z: float) -> float:
 			var t := smoothstep(radius * 0.55, radius, d)
 			h = lerpf(float(disc["height"]), h, t)
 	return h
+
+
+func height_at(x: float, z: float) -> float:
+	var h := _base_height(x, z)
+	if _river_segs.is_empty():
+		return h
+	# Escavação do canal: leito fundo no meio, margem suave até a planície.
+	for seg_idx in _river_candidates(x, z):
+		var seg: Dictionary = _river_segs[seg_idx]
+		var a: Vector2 = seg["a"]
+		var ab: Vector2 = seg["b"] - a
+		var l2 := ab.length_squared()
+		var t := 0.0
+		if l2 > 0.0:
+			t = clampf((Vector2(x, z) - a).dot(ab) / l2, 0.0, 1.0)
+		var dist := Vector2(x, z).distance_to(a + ab * t)
+		var half := lerpf(float(seg["half_a"]), float(seg["half_b"]), t)
+		var bank_r := half + 14.0
+		if dist >= bank_r:
+			continue
+		var bed := lerpf(float(seg["bed_a"]), float(seg["bed_b"]), t)
+		if dist <= half:
+			var edge := dist / maxf(half, 0.01)
+			h = minf(h, bed + edge * edge * 0.45)
+		else:
+			var bt := smoothstep(half, bank_r, dist)
+			h = minf(h, lerpf(bed + 0.45, h, bt))
+	return h
+
+
+func _river_candidates(x: float, z: float) -> Array:
+	# Segmentos são inseridos com folga de 32 m (> raio da margem), então a
+	# célula do próprio ponto já contém tudo que pode afetar a altura ali.
+	var cell := Vector2i(floori(x / 64.0), floori(z / 64.0))
+	return _river_hash.get(cell, [])
+
+
+# Distância ao rio mais próximo + meia-largura e nível da água ali.
+# Retorna Vector3(dist, half, water_y); dist enorme quando não há rio perto.
+func _river_info(x: float, z: float) -> Vector3:
+	var best := Vector3(1e9, 0.0, 0.0)
+	if _river_segs.is_empty():
+		return best
+	for seg_idx in _river_candidates(x, z):
+		var seg: Dictionary = _river_segs[seg_idx]
+		var a: Vector2 = seg["a"]
+		var ab: Vector2 = seg["b"] - a
+		var l2 := ab.length_squared()
+		var t := 0.0
+		if l2 > 0.0:
+			t = clampf((Vector2(x, z) - a).dot(ab) / l2, 0.0, 1.0)
+		var dist := Vector2(x, z).distance_to(a + ab * t)
+		if dist < best.x:
+			best = Vector3(dist,
+				lerpf(float(seg["half_a"]), float(seg["half_b"]), t),
+				lerpf(float(seg["water_a"]), float(seg["water_b"]), t))
+	return best
 
 
 func _slope_at(x: float, z: float) -> float:
@@ -244,6 +307,17 @@ func _terrain_color(x: float, z: float, h: float, slope: float) -> Color:
 		c = c.lerp(Color(0.45, 0.42, 0.40), clampf((slope - 0.55) * 1.6, 0.0, 0.85))
 	if h > 78.0:
 		c = c.lerp(Color(0.92, 0.94, 0.97), clampf((h - 78.0) / 18.0, 0.0, 1.0))
+	# Margem do rio: cascalho molhado no leito, terra úmida escura na borda.
+	var rinfo := _river_info(x, z)
+	if rinfo.x < rinfo.y + 11.0 and h < rinfo.z + 3.2:
+		var gravel := Color(0.48, 0.44, 0.37).lerp(Color(0.34, 0.36, 0.30),
+				_noise_detail.get_noise_2d(x * 0.8, z * 0.8) * 0.5 + 0.5)
+		var wet := Color(0.30, 0.28, 0.19)
+		if rinfo.x <= rinfo.y + 1.5:
+			c = gravel
+		else:
+			var wt := smoothstep(rinfo.y + 1.5, rinfo.y + 11.0, rinfo.x)
+			c = wet.lerp(c, wt)
 	var jitter := 0.94 + _noise_detail.get_noise_2d(x * 3.1, z * 3.1) * 0.06
 	return Color(c.r * jitter, c.g * jitter, c.b * jitter)
 
@@ -345,6 +419,12 @@ func _ribbon_into(st: SurfaceTool, points: Array[Vector3], width: float, color: 
 		var side := Vector3(-dir.z, 0.0, dir.x) * width * 0.5
 		var y0 := maxf(height_at(p0.x, p0.z), min_y) + lift
 		var y1 := maxf(height_at(p1.x, p1.z), min_y) + lift
+		var r0 := _river_info(p0.x, p0.z)
+		var r1 := _river_info(p1.x, p1.z)
+		if r0.x < r0.y + 7.0:
+			y0 = maxf(y0, r0.z + 2.1)
+		if r1.x < r1.y + 7.0:
+			y1 = maxf(y1, r1.z + 2.1)
 		var a := Vector3(p0.x, y0, p0.z) - side
 		var b := Vector3(p0.x, y0, p0.z) + side
 		var c := Vector3(p1.x, y1, p1.z) + side
@@ -391,6 +471,7 @@ func _build_roads() -> void:
 			edges.append(pair)
 	var mi := MeshInstance3D.new()
 	mi.name = "OW_Roads"
+	var road_polylines: Array = []
 	var road_st := SurfaceTool.new()
 	road_st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	for e in edges:
@@ -407,6 +488,7 @@ func _build_roads() -> void:
 			var t := float(s) / float(segments)
 			var p := from.lerp(mid, t).lerp(mid.lerp(to, t), t)
 			points.append(Vector3(p.x, 0.0, p.z))
+		road_polylines.append(points)
 		_ribbon_into(road_st, points, 5.5, Color(0.55, 0.45, 0.32), 0.18, SEA_LEVEL + 0.25)
 	road_st.generate_normals()
 	var combined := road_st.commit()
@@ -414,41 +496,541 @@ func _build_roads() -> void:
 	mi.mesh = combined
 	mi.set_meta("skip_collision", true)
 	add_child(mi)
+	_build_bridges(road_polylines)
+
+
+func _build_bridges(road_polylines: Array) -> void:
+	# Ponte de pedra onde a estrada cruza um rio: tabuleiro, parapeitos e
+	# pilares dentro d'água. Sem isso a estrada simplesmente mergulhava.
+	if _river_segs.is_empty():
+		return
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var placed: Array[Vector2] = []
+	var stone := Color(0.52, 0.50, 0.46)
+	var stone_dark := Color(0.42, 0.40, 0.37)
+	var wood := Color(0.45, 0.33, 0.21)
+	for points in road_polylines:
+		for i in points.size() - 1:
+			var a := Vector2(points[i].x, points[i].z)
+			var b := Vector2(points[i + 1].x, points[i + 1].z)
+			var mid := (a + b) * 0.5
+			var info := _river_info(mid.x, mid.y)
+			if info.x > info.y + 2.0:
+				continue
+			if placed.any(func(q: Vector2) -> bool: return q.distance_to(mid) < 55.0):
+				continue
+			placed.append(mid)
+			var dir := (b - a).normalized()
+			var side := Vector2(-dir.y, dir.x)
+			var deck_y := info.z + 2.3
+			var half_len := info.y + 7.5
+			var half_w := 3.4
+			# Tabuleiro.
+			_box_rot(st, mid, dir, side, half_len, half_w, deck_y - 0.55, deck_y, wood)
+			# Parapeitos de pedra.
+			for sgn in [-1.0, 1.0]:
+				var rail_center: Vector2 = mid + side * float(sgn) * (half_w - 0.25)
+				_box_rot(st, rail_center, dir, side, half_len, 0.28, deck_y, deck_y + 0.95, stone)
+				for post_t in [-0.85, -0.3, 0.3, 0.85]:
+					var post: Vector2 = rail_center + dir * float(post_t) * half_len
+					_box_rot(st, post, dir, side, 0.34, 0.34, deck_y, deck_y + 1.25, stone_dark)
+			# Pilares nas margens e no meio do canal.
+			for pier_t in [-0.72, 0.0, 0.72]:
+				var pier: Vector2 = mid + dir * float(pier_t) * half_len
+				_box_rot(st, pier, dir, side, 0.8, half_w * 0.8,
+						info.z - 2.2, deck_y - 0.5, stone_dark)
+	if placed.is_empty():
+		return
+	st.generate_normals()
+	var mesh := st.commit()
+	mesh.surface_set_material(0, _mat_vertex)
+	var mi := MeshInstance3D.new()
+	mi.name = "OW_Bridges"
+	mi.mesh = mesh
+	mi.set_meta("skip_collision", true)
+	add_child(mi)
+
+
+func _box_rot(st: SurfaceTool, center: Vector2, dir: Vector2, side: Vector2,
+		half_len: float, half_w: float, y0: float, y1: float, color: Color) -> void:
+	var corners: Array[Vector3] = []
+	for sy in [y0, y1]:
+		for sl in [-1.0, 1.0]:
+			for sw in [-1.0, 1.0]:
+				var q: Vector2 = center + dir * float(sl) * half_len + side * float(sw) * half_w
+				corners.append(Vector3(q.x, float(sy), q.y))
+	# corners: 0..3 base (-,-),(-,+),(+,-),(+,+); 4..7 topo idem
+	var faces := [[4, 5, 7, 6], [0, 2, 3, 1], [0, 1, 5, 4],
+			[2, 6, 7, 3], [1, 3, 7, 5], [0, 4, 6, 2]]
+	for f in faces:
+		_quad(st, corners[f[0]], corners[f[1]], corners[f[2]], corners[f[3]], color)
+
+
+# ---------- Rios detalhados ----------
+# Planejamento: nascentes em terreno alto, descida pelo gradiente com
+# momento e meandros, afluentes que deságuam nos rios principais. O canal é
+# escavado no height_at (leito + margens), a água é uma malha com seção
+# transversal e shader de correnteza, e as margens ganham cascalho, terra
+# molhada, juncos, pedras, troncos, bancos de areia e espuma nas corredeiras.
+
+func _plan_rivers() -> void:
+	_rivers.clear()
+	_river_segs.clear()
+	_river_hash.clear()
+	var sources: Array[Vector2] = []
+	for _attempt in 900:
+		if _rivers.size() >= 5:
+			break
+		var p := Vector2(_rng.randf_range(-1450.0, 1450.0), _rng.randf_range(-1450.0, 1450.0))
+		var h := raw_height(p.x, p.y)
+		if h < 25.0 or h > 60.0:
+			continue
+		if sources.any(func(q: Vector2) -> bool: return q.distance_to(p) < 420.0):
+			continue
+		if settlement_positions.any(func(s: Vector3) -> bool:
+				return Vector2(s.x, s.z).distance_to(p) < 260.0):
+			continue
+		var path := _descend_river(p, false)
+		if path.size() < 32:
+			continue
+		sources.append(p)
+		_register_river(path, 1.7, 6.8)
+	# Afluentes: nascem perto de um rio principal e deságuam nele.
+	var mains := _rivers.size()
+	for _attempt in 400:
+		if _rivers.size() >= mains + 4 or mains == 0:
+			break
+		var main: Dictionary = _rivers[_rng.randi_range(0, mains - 1)]
+		var pts: Array = main["points"]
+		var anchor: Vector2 = pts[_rng.randi_range(pts.size() / 4, pts.size() * 3 / 4)]
+		var ang := _rng.randf() * TAU
+		var p := anchor + Vector2(cos(ang), sin(ang)) * _rng.randf_range(520.0, 920.0)
+		if absf(p.x) > 1520.0 or absf(p.y) > 1520.0:
+			continue
+		var h := raw_height(p.x, p.y)
+		if h < 21.0 or h > 60.0:
+			continue
+		if sources.any(func(q: Vector2) -> bool: return q.distance_to(p) < 380.0):
+			continue
+		var path := _descend_river(p, true)
+		if path.size() < 26:
+			continue
+		sources.append(p)
+		_register_river(path, 1.2, 3.4)
+
+
+func _descend_river(start: Vector2, join_existing: bool) -> Array[Vector2]:
+	var points: Array[Vector2] = []
+	var current := start
+	var dir := Vector2.ZERO
+	var phase := _rng.randf() * TAU
+	var visited := {}
+	for step in 240:
+		points.append(current)
+		var h := _base_height(current.x, current.y)
+		if h < SEA_LEVEL + 1.0:
+			break
+		# Anti-loop: bacia fechada não vira rio em espiral infinita.
+		var cell := Vector2i(floori(current.x / 56.0), floori(current.y / 56.0))
+		if visited.has(cell) and step - int(visited[cell]) > 24:
+			break
+		if not visited.has(cell):
+			visited[cell] = step
+		if join_existing and step > 12 and _river_info(current.x, current.y).x < 20.0:
+			break
+		var e := 16.0
+		var grad := Vector2(
+			_base_height(current.x + e, current.y) - _base_height(current.x - e, current.y),
+			_base_height(current.x, current.y + e) - _base_height(current.x, current.y - e))
+		if grad.length() < 0.002:
+			break
+		var downhill := -grad.normalized()
+		# Momento + meandro senoidal: o rio serpenteia em vez de descer reto.
+		var meander := Vector2(-downhill.y, downhill.x) * sin(step * 0.32 + phase) * 0.42
+		# Em terreno baixo e plano, mistura a direção da costa para o rio
+		# terminar no mar em vez de vagar pela planície.
+		var coast := current.normalized() if current.length() > 60.0 else Vector2.ZERO
+		var coast_weight := clampf((14.0 - h) / 14.0, 0.0, 0.75)
+		var wanted := (downhill + meander + coast * coast_weight).normalized()
+		if dir == Vector2.ZERO:
+			dir = wanted
+		dir = dir.lerp(wanted, 0.38).normalized()
+		# Repulsão suave das cidades: rio passa perto, não atravessa a praça.
+		for s in settlement_positions:
+			var away := current - Vector2(s.x, s.z)
+			var d := away.length()
+			if d > 1.0 and d < 190.0:
+				dir = (dir + away.normalized() * (1.0 - d / 190.0) * 1.6).normalized()
+		var next := current + dir * 16.0
+		# Se o passo sobe demais, tenta girar procurando a descida.
+		if _base_height(next.x, next.y) > h + 1.6:
+			var found := false
+			for turn in [0.5, -0.5, 1.0, -1.0, 1.6, -1.6]:
+				var cand_dir := dir.rotated(turn)
+				var cand := current + cand_dir * 16.0
+				if _base_height(cand.x, cand.y) <= h + 0.6:
+					dir = cand_dir
+					next = cand
+					found = true
+					break
+			if not found:
+				break
+		current = next
+		if current.length() > WORLD_HALF * 0.99:
+			break
+	# Suaviza (Chaikin) e reamostra a cada ~14 m.
+	for _pass in 2:
+		if points.size() < 3:
+			break
+		var smoothed: Array[Vector2] = [points[0]]
+		for i in points.size() - 1:
+			smoothed.append(points[i].lerp(points[i + 1], 0.25))
+			smoothed.append(points[i].lerp(points[i + 1], 0.75))
+		smoothed.append(points[points.size() - 1])
+		points = smoothed
+	var resampled: Array[Vector2] = []
+	var acc := 0.0
+	for i in points.size():
+		if i == 0 or i == points.size() - 1:
+			resampled.append(points[i])
+			acc = 0.0
+			continue
+		acc += points[i].distance_to(points[i - 1])
+		if acc >= 14.0:
+			resampled.append(points[i])
+			acc = 0.0
+	return resampled
+
+
+func _register_river(points: Array[Vector2], half_start: float, half_end: float) -> void:
+	var widths := PackedFloat32Array()
+	var beds := PackedFloat32Array()
+	var waters := PackedFloat32Array()
+	var prev_bed := 1e9
+	var prev_water := 1e9
+	var total := 0.0
+	for i in points.size() - 1:
+		total += points[i].distance_to(points[i + 1])
+	var travelled := 0.0
+	for i in points.size():
+		if i > 0:
+			travelled += points[i].distance_to(points[i - 1])
+		var f := travelled / maxf(total, 1.0)
+		var variation := 1.0 + _noise_detail.get_noise_2d(points[i].x * 0.6, points[i].y * 0.6) * 0.22
+		var half := lerpf(half_start, half_end, pow(f, 0.65)) * variation
+		var ground := _base_height(points[i].x, points[i].y)
+		var depth := 1.35 + half * 0.24
+		var bed := minf(prev_bed - 0.02, ground - depth)
+		var water := minf(prev_water - 0.015, bed + depth * 0.62)
+		if ground < 3.0:
+			water = lerpf(water, SEA_LEVEL + 0.06, clampf((3.0 - ground) / 3.0, 0.0, 1.0))
+			bed = minf(bed, water - 0.7)
+		prev_bed = bed
+		prev_water = water
+		widths.append(half)
+		beds.append(bed)
+		waters.append(water)
+	var river := {"points": points, "widths": widths, "beds": beds,
+			"waters": waters, "length": total}
+	_rivers.append(river)
+	for i in points.size() - 1:
+		var seg := {"a": points[i], "b": points[i + 1],
+			"half_a": widths[i], "half_b": widths[i + 1],
+			"bed_a": beds[i], "bed_b": beds[i + 1],
+			"water_a": waters[i], "water_b": waters[i + 1]}
+		var idx := _river_segs.size()
+		_river_segs.append(seg)
+		var lo := Vector2(minf(points[i].x, points[i + 1].x), minf(points[i].y, points[i + 1].y)) - Vector2(32, 32)
+		var hi := Vector2(maxf(points[i].x, points[i + 1].x), maxf(points[i].y, points[i + 1].y)) + Vector2(32, 32)
+		for cx in range(floori(lo.x / 64.0), floori(hi.x / 64.0) + 1):
+			for cz in range(floori(lo.y / 64.0), floori(hi.y / 64.0) + 1):
+				var key := Vector2i(cx, cz)
+				if not _river_hash.has(key):
+					_river_hash[key] = []
+				_river_hash[key].append(idx)
 
 
 func _build_rivers() -> void:
-	# Rios descem o gradiente a partir de pontos altos até o mar.
-	var river_index := 0
-	for _attempt in 40:
-		if river_index >= 4:
-			break
-		var p := Vector2(_rng.randf_range(-1400.0, 1400.0), _rng.randf_range(-1400.0, 1400.0))
-		if raw_height(p.x, p.y) < 42.0:
-			continue
-		var points: Array[Vector3] = []
-		var current := p
-		for _step in 220:
-			points.append(Vector3(current.x, 0.0, current.y))
-			var h := height_at(current.x, current.y)
-			if h < SEA_LEVEL + 0.6:
-				break
-			var e := 14.0
-			var grad := Vector2(
-				height_at(current.x + e, current.y) - height_at(current.x - e, current.y),
-				height_at(current.x, current.y + e) - height_at(current.x, current.y - e))
-			if grad.length() < 0.001:
-				break
-			current -= grad.normalized() * 20.0
-			if current.length() > WORLD_HALF * 0.98:
-				break
-		if points.size() < 18:
-			continue
-		var mi := MeshInstance3D.new()
-		mi.name = "OW_River_%02d" % river_index
-		mi.mesh = _ribbon(points, 8.0, Color(0.16, 0.36, 0.55), 0.22, SEA_LEVEL + 0.05)
-		mi.set_meta("skip_collision", true)
-		add_child(mi)
-		river_index += 1
+	if _rivers.is_empty():
+		return
+	var water_verts := PackedVector3Array()
+	var water_uvs := PackedVector2Array()
+	var water_indices := PackedInt32Array()
+	var bed_st := SurfaceTool.new()
+	bed_st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var bank_st := SurfaceTool.new()
+	bank_st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var foam_st := SurfaceTool.new()
+	foam_st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var reed_transforms: Array[Transform3D] = []
+	var rock_transforms: Array[Transform3D] = []
+	var log_transforms: Array[Transform3D] = []
+	var lily_transforms: Array[Transform3D] = []
+	var bar_transforms: Array[Transform3D] = []
+	var rng := RandomNumberGenerator.new()
+	rng.seed = world_seed + 777
+	var across := [-1.0, -0.66, -0.33, 0.0, 0.33, 0.66, 1.0]
+	for river in _rivers:
+		var points: Array = river["points"]
+		var widths: PackedFloat32Array = river["widths"]
+		var beds: PackedFloat32Array = river["beds"]
+		var waters: PackedFloat32Array = river["waters"]
+		var base_idx := water_verts.size()
+		var travelled := 0.0
+		for i in points.size():
+			var p: Vector2 = points[i]
+			if i > 0:
+				travelled += p.distance_to(points[i - 1])
+			var tangent: Vector2
+			if i == 0:
+				tangent = (points[1] - p).normalized()
+			elif i == points.size() - 1:
+				tangent = (p - points[i - 1]).normalized()
+			else:
+				tangent = (points[i + 1] - points[i - 1]).normalized()
+			var side := Vector2(-tangent.y, tangent.x)
+			var half := widths[i]
+			# Água: seção transversal com leve abaulamento no meio.
+			for k in across.size():
+				var off: float = across[k]
+				var wp := p + side * off * half * 0.94
+				var wy := waters[i] + (1.0 - off * off) * 0.07
+				water_verts.append(Vector3(wp.x, wy, wp.y))
+				water_uvs.append(Vector2((off + 1.0) * 0.5, travelled / 12.0))
+			if i > 0:
+				var row := base_idx + i * across.size()
+				var prev := row - across.size()
+				for k in across.size() - 1:
+					water_indices.append_array([prev + k, row + k, prev + k + 1,
+							prev + k + 1, row + k, row + k + 1])
+			# Leito de cascalho sob a água + faixa de terra molhada nas margens.
+			if i > 0:
+				var pp: Vector2 = points[i - 1]
+				var ptangent := (p - pp).normalized()
+				var pside := Vector2(-ptangent.y, ptangent.x)
+				_river_band(bed_st, pp, pside, widths[i - 1], beds[i - 1],
+						p, side, half, beds[i], -1.22, 1.22, rng)
+				_river_bank(bank_st, pp, pside, widths[i - 1], p, side, half, -1.0)
+				_river_bank(bank_st, pp, pside, widths[i - 1], p, side, half, 1.0)
+				# Corredeira: queda forte vira espuma atravessando o canal.
+				var drop := waters[i - 1] - waters[i]
+				var seg_len := p.distance_to(pp)
+				if drop / maxf(seg_len, 1.0) > 0.016 and rng.randf() < 0.8:
+					_river_foam(foam_st, pp.lerp(p, 0.5), side, tangent, half * 0.9, waters[i] + 0.09, rng)
+			# Detalhes de margem espaçados ao longo do curso.
+			if i % 2 == 0:
+				_river_details(rng, p, side, tangent, half, waters[i],
+						reed_transforms, rock_transforms, log_transforms,
+						lily_transforms, bar_transforms)
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = water_verts
+	arrays[Mesh.ARRAY_TEX_UV] = water_uvs
+	arrays[Mesh.ARRAY_INDEX] = water_indices
+	var normals := PackedVector3Array()
+	normals.resize(water_verts.size())
+	normals.fill(Vector3.UP)
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	var water_mesh := ArrayMesh.new()
+	water_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var water_mat := ShaderMaterial.new()
+	water_mat.shader = preload("res://shaders/procedural_river.gdshader")
+	water_mesh.surface_set_material(0, water_mat)
+	var water_mi := MeshInstance3D.new()
+	water_mi.name = "OW_RiverWater"
+	water_mi.mesh = water_mesh
+	water_mi.set_meta("skip_collision", true)
+	add_child(water_mi)
+	_add_river_surface("OW_Riverbed", bed_st)
+	_add_river_surface("OW_RiverBanks", bank_st)
+	var foam_mesh := foam_st.commit()
+	if foam_mesh != null and foam_mesh.get_surface_count() > 0:
+		var foam_mat := StandardMaterial3D.new()
+		foam_mat.vertex_color_use_as_albedo = true
+		foam_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		foam_mat.roughness = 0.6
+		foam_mesh.surface_set_material(0, foam_mat)
+		var foam_mi := MeshInstance3D.new()
+		foam_mi.name = "OW_RiverFoam"
+		foam_mi.mesh = foam_mesh
+		foam_mi.set_meta("skip_collision", true)
+		add_child(foam_mi)
+	_add_multimesh("OW_Reeds", _reed_mesh(), reed_transforms)
+	_add_multimesh("OW_RiverRocks", _rock_mesh(), rock_transforms)
+	_add_multimesh("OW_RiverLogs", _log_mesh(), log_transforms)
+	_add_multimesh("OW_LilyPads", _lily_mesh(), lily_transforms)
+	_add_multimesh("OW_SandBars", _sand_bar_mesh(), bar_transforms)
+
+
+func _add_river_surface(node_name: String, st: SurfaceTool) -> void:
+	st.generate_normals()
+	var mesh := st.commit()
+	if mesh == null or mesh.get_surface_count() == 0:
+		return
+	mesh.surface_set_material(0, _mat_vertex)
+	var mi := MeshInstance3D.new()
+	mi.name = node_name
+	mi.mesh = mesh
+	mi.set_meta("skip_collision", true)
+	add_child(mi)
+
+
+func _river_band(st: SurfaceTool, pa: Vector2, side_a: Vector2, half_a: float, bed_a: float,
+		pb: Vector2, side_b: Vector2, half_b: float, bed_b: float,
+		off0: float, off1: float, rng: RandomNumberGenerator) -> void:
+	var steps := [-1.22, -0.7, 0.0, 0.7, 1.22]
+	for k in steps.size() - 1:
+		var o0: float = steps[k]
+		var o1: float = steps[k + 1]
+		var quad := [
+			Vector3(pa.x + side_a.x * o0 * half_a, bed_a + 0.05 + o0 * o0 * 0.4, pa.y + side_a.y * o0 * half_a),
+			Vector3(pb.x + side_b.x * o0 * half_b, bed_b + 0.05 + o0 * o0 * 0.4, pb.y + side_b.y * o0 * half_b),
+			Vector3(pb.x + side_b.x * o1 * half_b, bed_b + 0.05 + o1 * o1 * 0.4, pb.y + side_b.y * o1 * half_b),
+			Vector3(pa.x + side_a.x * o1 * half_a, bed_a + 0.05 + o1 * o1 * 0.4, pa.y + side_a.y * o1 * half_a),
+		]
+		var tone := rng.randf_range(0.82, 1.12)
+		var algae := clampf(absf(o0) - 0.4, 0.0, 1.0)
+		var color := Color(0.46 * tone, 0.42 * tone, 0.34 * tone).lerp(
+				Color(0.24, 0.34, 0.22), algae * 0.55)
+		for v in [quad[0], quad[1], quad[3], quad[1], quad[2], quad[3]]:
+			st.set_color(color)
+			st.add_vertex(v)
+
+
+func _river_bank(st: SurfaceTool, pa: Vector2, side_a: Vector2, half_a: float,
+		pb: Vector2, side_b: Vector2, half_b: float, sign_side: float) -> void:
+	# Faixa de terra molhada do espelho d'água até a planície, colada no terreno.
+	var offs := [0.92, 1.25, 1.8, 2.6]
+	for k in offs.size() - 1:
+		var o0: float = offs[k] * sign_side
+		var o1: float = offs[k + 1] * sign_side
+		var pts2d := [pa + side_a * o0 * half_a, pb + side_b * o0 * half_b,
+				pb + side_b * o1 * half_b, pa + side_a * o1 * half_a]
+		var quad: Array[Vector3] = []
+		for q in pts2d:
+			quad.append(Vector3(q.x, height_at(q.x, q.y) + 0.07, q.y))
+		var color := Color(0.32, 0.29, 0.20).lerp(Color(0.36, 0.42, 0.22),
+				float(k) / float(offs.size() - 1))
+		var order := [0, 1, 3, 1, 2, 3] if sign_side > 0.0 else [0, 3, 1, 1, 3, 2]
+		for idx in order:
+			st.set_color(color)
+			st.add_vertex(quad[idx])
+
+
+func _river_foam(st: SurfaceTool, center: Vector2, side: Vector2, tangent: Vector2,
+		half: float, y: float, rng: RandomNumberGenerator) -> void:
+	for _patch in rng.randi_range(2, 4):
+		var off := rng.randf_range(-0.75, 0.75) * half
+		var c := center + side * off + tangent * rng.randf_range(-3.0, 3.0)
+		var r := rng.randf_range(0.8, 2.0)
+		var color := Color(0.88, 0.93, 0.93, rng.randf_range(0.25, 0.55))
+		# Mancha alongada na direção da correnteza.
+		var corners := [c - side * r - tangent * r * 1.8, c + side * r - tangent * r * 1.8,
+				c + side * r + tangent * r * 1.8, c - side * r + tangent * r * 1.8]
+		for idx in [0, 1, 3, 1, 2, 3]:
+			st.set_color(color)
+			st.set_normal(Vector3.UP)
+			st.add_vertex(Vector3(corners[idx].x, y, corners[idx].y))
+
+
+func _river_details(rng: RandomNumberGenerator, p: Vector2, side: Vector2,
+		tangent: Vector2, half: float, water_y: float,
+		reeds: Array[Transform3D], rocks: Array[Transform3D],
+		logs: Array[Transform3D], lilies: Array[Transform3D],
+		bars: Array[Transform3D]) -> void:
+	var roll := rng.randf()
+	if roll < 0.34:
+		# Touceira de juncos na linha d'água.
+		var sgn := 1.0 if rng.randf() < 0.5 else -1.0
+		for _tuft in rng.randi_range(2, 5):
+			var q := p + side * sgn * half * rng.randf_range(0.88, 1.12) \
+					+ tangent * rng.randf_range(-5.0, 5.0)
+			var sc := rng.randf_range(0.8, 1.5)
+			var basis := Basis(Vector3.UP, rng.randf() * TAU).scaled(Vector3.ONE * sc)
+			reeds.append(Transform3D(basis, Vector3(q.x, water_y - 0.25, q.y)))
+	elif roll < 0.48:
+		# Pedras no canal e na margem (quebram o espelho e fazem corredeira).
+		for _rock in rng.randi_range(1, 3):
+			var q := p + side * rng.randf_range(-0.95, 0.95) * half \
+					+ tangent * rng.randf_range(-5.0, 5.0)
+			var sc := rng.randf_range(0.35, 1.15)
+			var basis := Basis(Vector3.UP, rng.randf() * TAU).scaled(
+					Vector3(sc, sc * rng.randf_range(0.55, 0.9), sc))
+			rocks.append(Transform3D(basis, Vector3(q.x, water_y - 0.35, q.y)))
+	elif roll < 0.54:
+		# Tronco caído atravessando ou encostado na margem.
+		var q := p + side * rng.randf_range(-0.5, 0.5) * half
+		var basis := Basis(Vector3.UP, atan2(tangent.x, tangent.y) + rng.randf_range(-0.7, 0.7)) \
+				.scaled(Vector3.ONE * rng.randf_range(0.8, 1.3))
+		logs.append(Transform3D(basis, Vector3(q.x, water_y - 0.12, q.y)))
+	elif roll < 0.60 and half > 3.6:
+		# Vitória-régia em trecho largo e calmo.
+		for _pad in rng.randi_range(2, 6):
+			var q := p + side * rng.randf_range(-0.7, 0.7) * half \
+					+ tangent * rng.randf_range(-6.0, 6.0)
+			var sc := rng.randf_range(0.5, 1.1)
+			var basis := Basis(Vector3.UP, rng.randf() * TAU).scaled(Vector3(sc, 1.0, sc))
+			lilies.append(Transform3D(basis, Vector3(q.x, water_y + 0.10, q.y)))
+	elif roll < 0.66 and half > 3.2:
+		# Banco de areia encostado numa margem.
+		var sgn := 1.0 if rng.randf() < 0.5 else -1.0
+		var q := p + side * sgn * half * 0.78
+		var basis := Basis(Vector3.UP, atan2(tangent.x, tangent.y)) \
+				.scaled(Vector3(half * 0.55, 1.0, rng.randf_range(3.0, 5.5)))
+		bars.append(Transform3D(basis, Vector3(q.x, water_y - 0.18, q.y)))
+
+
+func _reed_mesh() -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for k in 5:
+		var ang := TAU * float(k) / 5.0
+		var base := Vector3(cos(ang) * 0.22, 0.0, sin(ang) * 0.22)
+		_cone(st, base, 0.055, 1.7, Color(0.22, 0.42, 0.20), 4)
+	_cone(st, Vector3(0.1, 1.15, 0.05), 0.09, 0.55, Color(0.36, 0.24, 0.14), 5)
+	st.generate_normals()
+	var mesh := st.commit()
+	mesh.surface_set_material(0, _mat_vertex)
+	return mesh
+
+
+func _log_mesh() -> ArrayMesh:
+	# Tronco deitado ao longo do Z local, com galho curto.
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var color := Color(0.38, 0.28, 0.19)
+	for i in 6:
+		var a0 := TAU * float(i) / 6.0
+		var a1 := TAU * float(i + 1) / 6.0
+		var p0 := Vector3(cos(a0) * 0.24, 0.24 + sin(a0) * 0.24, -2.3)
+		var p1 := Vector3(cos(a1) * 0.24, 0.24 + sin(a1) * 0.24, -2.3)
+		_quad(st, p0, p1, p1 + Vector3(0, 0, 4.6), p0 + Vector3(0, 0, 4.6), color)
+	_cone(st, Vector3(0.1, 0.35, 0.8), 0.07, 0.9, color, 4)
+	st.generate_normals()
+	var mesh := st.commit()
+	mesh.surface_set_material(0, _mat_vertex)
+	return mesh
+
+
+func _lily_mesh() -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	_cone(st, Vector3.ZERO, 0.55, 0.07, Color(0.20, 0.44, 0.24), 8)
+	st.generate_normals()
+	var mesh := st.commit()
+	mesh.surface_set_material(0, _mat_vertex)
+	return mesh
+
+
+func _sand_bar_mesh() -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	_cone(st, Vector3.ZERO, 1.0, 0.5, Color(0.74, 0.68, 0.50), 9)
+	st.generate_normals()
+	var mesh := st.commit()
+	mesh.surface_set_material(0, _mat_vertex)
+	return mesh
 
 
 # ---------- Construção de malhas (caixas, prismas, cones) ----------
@@ -878,6 +1460,9 @@ func _scatter_vegetation() -> void:
 		var h := height_at(p.x, p.y)
 		if h < 1.6 or h > 62.0:
 			continue
+		var rinfo := _river_info(p.x, p.y)
+		if rinfo.x < rinfo.y + 2.5:
+			continue  # dentro do canal não nasce árvore (juncos cuidam da margem)
 		var near_city := false
 		for s in settlement_positions:
 			if Vector2(s.x, s.z).distance_to(p) < 92.0:

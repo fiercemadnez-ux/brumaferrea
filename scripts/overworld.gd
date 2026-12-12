@@ -2434,6 +2434,14 @@ func _skip_collision(node_name: StringName) -> bool:
 	return false
 
 
+func _apply_river_shader(mi: MeshInstance3D) -> void:
+	# A água do GLB (OW_RiverWater) usa o mesmo shader de correnteza do mundo
+	# procedural: profundidade por UV.x, espuma nas margens, fluxo rio abaixo.
+	var mat := ShaderMaterial.new()
+	mat.shader = preload("res://shaders/procedural_river.gdshader")
+	mi.material_override = mat
+
+
 func _stabilize_city_building_rendering(mi: MeshInstance3D) -> void:
 	# Cada edifício do GLB é uma malha completa (não há nós separados para cada
 	# parede). Margem extra evita culling incorreto da malha em vistas rasantes.
@@ -2508,6 +2516,8 @@ func _add_collision(node: Node) -> void:
 			mi.visibility_range_end_margin = 16.0
 		# Fade por dithering evita que detalhes simplesmente apareçam/desapareçam.
 		mi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+		if lower.contains("riverwater"):
+			_apply_river_shader(mi)
 		if lower.contains("building") or lower.contains("_walls_"):
 			# As superfícies de parede dos prédios e das muralhas devem
 			# continuar visíveis quando a câmera olha de lado; o limite de

@@ -54,3 +54,17 @@ v0.12 continuam abrindo; basta gerar de novo para ganhar as otimizações.
 - No jogo (`overworld.gd`), muralhas deixaram de ser tratadas como detalhe
   de 135 m com fade: usam a distância de construção (420 m), sem fade e com
   material de dois lados, como as casas.
+
+## v0.13.2 — rios detalhados
+
+- Água do rio com seção transversal de 7 pontos e UV de fluxo (UV.x atravessa
+  o rio, UV.y desce a cada ~12 m), material próprio `OW_RiverWater`
+  translúcido — antes era uma fita de 2 vértices com o material do oceano.
+- No jogo, o `OW_RiverWater` do GLB e os rios do mundo procedural usam o
+  shader `shaders/procedural_river.gdshader`: cor por profundidade, espuma
+  nas margens e correnteza animada rio abaixo.
+- Mundo procedural: rios planejados antes do terreno e canal escavado no
+  `height_at` (leito, margens, colisão coerentes), meandros, afluentes,
+  largura crescente rio abaixo, leito de cascalho, terra molhada, juncos,
+  pedras, troncos, vitórias-régias, bancos de areia, espuma nas corredeiras
+  e pontes de pedra onde as estradas cruzam.
