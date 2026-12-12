@@ -68,3 +68,14 @@ v0.12 continuam abrindo; basta gerar de novo para ganhar as otimizações.
   largura crescente rio abaixo, leito de cascalho, terra molhada, juncos,
   pedras, troncos, vitórias-régias, bancos de areia, espuma nas corredeiras
   e pontes de pedra onde as estradas cruzam.
+
+## v0.13.3 — rios do Blender com o mesmo detalhe do jogo
+
+- Correção: a lâmina de água usava a largura molhada da margem (até ~94 m de
+  largura no mundo de teste) em vez da largura do leito. Agora usa o leito,
+  e o canal escavado ficou mais estreito.
+- Alfa dos materiais translúcidos agora é gravado no Principled BSDF e
+  exporta no glTF (antes a água saía opaca).
+- Novos objetos de detalhe: `OW_Riverbed` (cascalho), `OW_RiverBanks`
+  (terra molhada + faixa verde), `OW_RiverFoam` (espuma nas bordas e nas
+  corredeiras), `OW_RiverReeds` (juncos e pedras) e `OW_RiverLogs` (troncos).

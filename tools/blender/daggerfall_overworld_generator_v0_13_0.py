@@ -1,4 +1,4 @@
-# Daggerfall Overworld Generator — v0.13.2
+# Daggerfall Overworld Generator — v0.13.3
 # Novidades em relação à v0.12.0 (pacote de desempenho/visual):
 #   * Atlas único das construções: 2 primitivas por casa (atlas + lanterna).
 #   * Janelas e lanternas como planos, não caixas completas.
@@ -13,7 +13,7 @@
 bl_info = {
     "name": "Procedural RPG Overworld Generator",
     "author": "Ravenhold / Custom",
-    "version": (0, 13, 2),
+    "version": (0, 13, 3),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > Overworld",
     "description": "Gera um overworld contínuo de RPG com relevo, biomas, rios, estradas, assentamentos e POIs (Daggerfall Overworld Generator v0.13.0)",
@@ -40,7 +40,7 @@ from mathutils import Vector, noise
 ROOT_COLLECTION = "Overworld_Generated"
 SEA_FLOOR_DEPTH = 32.0
 GENERATOR_NAME = "Procedural RPG Overworld Generator"
-GENERATOR_VERSION = "0.13.2"
+GENERATOR_VERSION = "0.13.3"
 METADATA_SCHEMA_VERSION = 4
 ROAD_MASK_ATTR = "OW_RoadMask"
 ROAD_COLOR = (0.30, 0.23, 0.15, 1)
@@ -100,7 +100,7 @@ RIVERBED_COLOR = (0.27, 0.23, 0.17)
 
 EXTRA_MATERIALS = {
     "OW_OceanWater": (0.055, 0.22, 0.32, 1),
-    "OW_RiverWater": (0.03, 0.23, 0.30, 0.88),  # água do rio: verde-azulada translúcida
+    "OW_RiverWater": (0.004, 0.045, 0.070, 0.88),  # linear: verde-azul escuro translúcido
     "OW_RoadDirt": (0.30, 0.23, 0.15, 1),
     "OW_WallPlaster": (0.55, 0.46, 0.34, 1),
     "OW_RoofThatch": (0.31, 0.19, 0.11, 1),
@@ -114,6 +114,10 @@ EXTRA_MATERIALS = {
     "OW_Leaves_C": (0.22, 0.34, 0.13, 1),
     "OW_Pine": (0.075, 0.25, 0.13, 1),
     "OW_Trunk": (0.22, 0.13, 0.065, 1),
+    "OW_Riverbed": (0.09, 0.075, 0.05, 1),
+    "OW_RiverBank": (0.045, 0.035, 0.02, 1),
+    "OW_RiverBankGrass": (0.05, 0.10, 0.03, 1),
+    "OW_RiverFoam": (0.55, 0.62, 0.62, 0.35),
 }
 
 # Real tileable image textures retained from v0.4.6. These maps are supported by glTF/GLB.
@@ -271,6 +275,17 @@ def ensure_material(name, color, roughness=0.9, metallic=0.0):
         bsdf.inputs["Base Color"].default_value = color
         bsdf.inputs["Roughness"].default_value = roughness
         bsdf.inputs["Metallic"].default_value = metallic
+        if len(color) > 3 and color[3] < 1.0:
+            # Sem isto o alfa some na exportação glTF e a água vira chapa opaca.
+            bsdf.inputs["Alpha"].default_value = color[3]
+            try:
+                mat.blend_method = "BLEND"
+            except Exception:
+                pass
+            try:
+                mat.surface_render_method = "BLENDED"
+            except Exception:
+                pass
     return mat
 
 
@@ -2287,8 +2302,8 @@ def carve_rivers(heights, rivers, settings, half, spacing):
         for (x, y, w, d), bed in zip(pts, beds):
             # Broad, grid-supported profile: the flat bed spans >= 1.5 cells and the banks >= 2.5 cells,
             # so even steep terrain gets several vertices across the channel (no trench).
-            r_in = max(w * 0.5, spacing * 0.75)
-            r_out = r_in + max(w * 1.1, spacing * 2.5)
+            r_in = max(w * 0.5, spacing * 0.5)
+            r_out = r_in + max(w * 0.9, spacing * 1.7)
             g = grounds[len(bed_hw)]
             water = waters[len(bed_hw)]
             if g - bed > 1e-6 and water < g:
@@ -2559,7 +2574,7 @@ def build_river_mesh(rivers, heights, half, spacing, settings):
                 travelled += math.hypot(x - pts[index - 1][0], y - pts[index - 1][1])
             length = math.hypot(dx, dy) or 1.0
             px, py = -dy / length, dx / length
-            hw = river["half_widths"][index] * 0.98
+            hw = min(river["half_widths"][index], river["bed_half_widths"][index] * 1.02)
             water_z = river["water_z"][index]
             for off in across:
                 verts.append((x + px * off * hw, y + py * off * hw,
@@ -2571,6 +2586,154 @@ def build_river_mesh(rivers, heights, half, spacing, settings):
             for k in range(len(across) - 1):
                 faces.append((row + k, nxt + k, nxt + k + 1, row + k + 1))
     return verts, faces, uvs
+
+
+def create_river_details(collection, rivers, heights, half, spacing, settings, rng):
+    """Detalhe de margem igual ao do mundo do jogo: leito de cascalho, faixa de
+    terra molhada, espuma nas bordas/corredeiras, juncos, pedras e troncos.
+    Sem isto o rio do Blender era só a lâmina de água sobre o canal pintado.
+    """
+    bed_verts, bed_faces, bed_uvs = [], [], []
+    bank_verts, bank_faces, bank_mats, bank_uvs = [], [], [], []
+    foam_verts, foam_faces, foam_uvs = [], [], []
+    trunks, canopy = _MeshBuilder(), _MeshBuilder()
+    counts = {"reeds": 0, "rocks": 0, "logs": 0}
+
+    def strip(verts, faces, uvs, rows, mats=None, mat_index=0):
+        start = len(verts)
+        for row in rows:
+            for (x, y, z, u, v) in row:
+                verts.append((x, y, z))
+                uvs.append((u, v))
+        width = len(rows[0])
+        for i in range(len(rows) - 1):
+            for k in range(width - 1):
+                a = start + i * width + k
+                faces.append((a, a + width, a + width + 1, a + 1))
+                if mats is not None:
+                    mats.append(mat_index)
+
+    for river in rivers:
+        pts = river["points"]
+        if len(pts) < 2:
+            continue
+        bed_rows, foam_l, foam_r = [], [], []
+        bank_rows = {(-1, 0): [], (-1, 1): [], (1, 0): [], (1, 1): []}
+        travelled = 0.0
+        for index, point in enumerate(pts):
+            x, y = point[0], point[1]
+            if index == 0:
+                dx, dy = pts[1][0] - x, pts[1][1] - y
+            elif index == len(pts) - 1:
+                dx, dy = x - pts[index - 1][0], y - pts[index - 1][1]
+            else:
+                dx = pts[index + 1][0] - pts[index - 1][0]
+                dy = pts[index + 1][1] - pts[index - 1][1]
+                travelled += math.hypot(x - pts[index - 1][0], y - pts[index - 1][1])
+            length = math.hypot(dx, dy) or 1.0
+            tx, ty = dx / length, dy / length
+            px, py = -ty, tx
+            hw = min(river["half_widths"][index], river["bed_half_widths"][index] * 1.02)
+            water_z = river["water_z"][index]
+            bed_z = river["bed_z"][index]
+            v = travelled / 12.0
+            bed_rows.append([
+                (x + px * off * hw * 1.18, y + py * off * hw * 1.18,
+                 bed_z + 0.06 + off * off * 0.5, (off + 1.0) * 0.5, v)
+                for off in (-1.0, -0.5, 0.0, 0.5, 1.0)])
+            for sign, foam_rows in ((-1, foam_l), (1, foam_r)):
+                foam_rows.append([
+                    (x + px * sign * hw * f, y + py * sign * hw * f,
+                     water_z + 0.09, 0.0 if f < 0.95 else 1.0, v)
+                    for f in (0.93, 0.995)])
+                for band, (f0, f1) in enumerate(((0.95, 1.22), (1.22, 1.65))):
+                    row = []
+                    for f in (f0, f1):
+                        qx, qy = x + px * sign * hw * f, y + py * sign * hw * f
+                        qz = sample_terrain(heights, qx, qy, half, spacing) + 0.09
+                        row.append((qx, qy, qz, float(band), v))
+                    bank_rows[(sign, band)].append(row)
+            # Juncos, pedras e troncos espaçados ao longo do curso.
+            if index % 1 == 0 and rng.random() < 0.85:
+                roll = rng.random()
+                sign = 1.0 if rng.random() < 0.5 else -1.0
+                if roll < 0.45:
+                    for _tuft in range(rng.randint(2, 5)):
+                        qx = x + px * sign * hw * rng.uniform(0.9, 1.12) + tx * rng.uniform(-6, 6)
+                        qy = y + py * sign * hw * rng.uniform(0.9, 1.12) + ty * rng.uniform(-6, 6)
+                        for k in range(5):
+                            ang = math.tau * k / 5.0
+                            _add_cone(canopy, qx + math.cos(ang) * 0.22,
+                                      qy + math.sin(ang) * 0.22, water_z - 0.3,
+                                      0.055, 0.0, rng.uniform(1.4, 2.2), 4,
+                                      rng.randrange(3), rng, jitter=0.1)
+                        _add_cone(trunks, qx, qy, water_z + 0.85, 0.09, 0.0, 0.55, 5, 0, rng)
+                        counts["reeds"] += 1
+                elif roll < 0.72:
+                    for _rock in range(rng.randint(1, 3)):
+                        qx = x + px * rng.uniform(-0.95, 0.95) * hw + tx * rng.uniform(-6, 6)
+                        qy = y + py * rng.uniform(-0.95, 0.95) * hw + ty * rng.uniform(-6, 6)
+                        _add_rock(canopy, qx, qy, water_z - 0.55, rng)
+                        counts["rocks"] += 1
+                elif roll < 0.82:
+                    qx = x + px * rng.uniform(-0.5, 0.5) * hw
+                    qy = y + py * rng.uniform(-0.5, 0.5) * hw
+                    _add_fallen_log(trunks, qx, qy, water_z - 0.25, rng)
+                    counts["logs"] += 1
+            # Espuma de corredeira onde a água cai forte.
+            if index > 0:
+                drop = river["water_z"][index - 1] - water_z
+                seg_len = math.hypot(x - pts[index - 1][0], y - pts[index - 1][1])
+                if drop / max(seg_len, 1.0) > 0.02 and rng.random() < 0.5:
+                    for _patch in range(rng.randint(1, 3)):
+                        cx = x + px * rng.uniform(-0.7, 0.7) * hw + tx * rng.uniform(-4, 4)
+                        cy = y + py * rng.uniform(-0.7, 0.7) * hw + ty * rng.uniform(-4, 4)
+                        r = rng.uniform(0.5, 1.1)
+                        start = len(foam_verts)
+                        for sx, sy in ((-1, -1.8), (1, -1.8), (1, 1.8), (-1, 1.8)):
+                            foam_verts.append((cx + px * sx * r + tx * sy * r,
+                                               cy + py * sx * r + ty * sy * r,
+                                               water_z + 0.11))
+                            foam_uvs.append((0.5, v))
+                        foam_faces.append((start, start + 1, start + 2, start + 3))
+        strip(bed_verts, bed_faces, bed_uvs, bed_rows)
+        strip(foam_verts, foam_faces, foam_uvs, foam_l)
+        strip(foam_verts, foam_faces, foam_uvs, foam_r)
+        for (sign, band), rows in bank_rows.items():
+            strip(bank_verts, bank_faces, bank_uvs, rows,
+                  mats=bank_mats, mat_index=band)
+    made = []
+    specs = [
+        ("OW_Riverbed", bed_verts, bed_faces, bed_uvs, ["OW_Riverbed"], None),
+        ("OW_RiverBanks", bank_verts, bank_faces, bank_uvs,
+         ["OW_RiverBank", "OW_RiverBankGrass"], bank_mats),
+        ("OW_RiverFoam", foam_verts, foam_faces, foam_uvs, ["OW_RiverFoam"], None),
+    ]
+    for name, verts, faces, uvs, materials, mats in specs:
+        if not verts:
+            continue
+        obj = make_object(name, verts, faces, collection, materials, mats, smooth=True)
+        if obj:
+            _apply_vertex_uvs(obj, uvs)
+            obj["world_role"] = "river_detail"
+            made.append(name)
+    for name, builder, materials in (
+            ("OW_RiverReeds", canopy, CANOPY_MATERIALS),
+            ("OW_RiverLogs", trunks, ["OW_Trunk"])):
+        if not builder.verts:
+            continue
+        obj = make_object(name, builder.verts, builder.faces, collection,
+                          materials, builder.mats, smooth=True)
+        if obj:
+            _apply_vertex_uvs(obj, builder.uvs)
+            obj["world_role"] = "river_detail"
+            obj["reed_count"] = counts["reeds"]
+            obj["rock_count"] = counts["rocks"]
+            obj["log_count"] = counts["logs"]
+            made.append(name)
+    print(f"[Overworld] detalhe de rio: {counts['reeds']} juncos, "
+          f"{counts['rocks']} pedras, {counts['logs']} troncos")
+    return made
 
 
 # -----------------------------------------------------------------------------
@@ -4427,6 +4590,8 @@ def build_world_objects(context, settings, data):
             river_water["world_role"] = "river_water_surface"
             river_water["water_material"] = "OW_RiverWater"
             river_water["river_count"] = len(rivers)
+        create_river_details(water_col, rivers, heights, half, spacing, settings,
+                             random.Random(settings.seed ^ 0x52495645))
 
     road_hash = PointHash(16.0)
     bridge_count = 0
